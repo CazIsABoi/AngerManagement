@@ -1,0 +1,328 @@
+"""
+Optional slur detection (Swedish and/or English) using Whisper via faster-whisper.
+
+Runs on the CPU only (never the graphics card) and only does work while you're
+talking: speech is cut into phrases at pauses, and each phrase is transcribed
+once. Transcripts are checked against word lists and then thrown away - they
+are never logged or saved.
+
+Swedish uses KBLab's kb-whisper (National Library of Sweden), English uses
+OpenAI Whisper. "Both" runs one of each per phrase.
+"""
+
+from __future__ import annotations
+
+import base64
+import importlib.util
+import json
+import os
+import queue
+import re
+import subprocess
+import sys
+import threading
+import time
+from collections import deque
+from pathlib import Path
+
+import numpy as np
+
+from audio_io import Resampler
+
+os.environ.setdefault("HF_HUB_DISABLE_TELEMETRY", "1")
+os.environ.setdefault("HF_HUB_DISABLE_SYMLINKS_WARNING", "1")
+import logging as _logging
+
+_logging.getLogger("faster_whisper").setLevel(_logging.WARNING)
+
+LANGUAGES = {"sv": "Swedish", "en": "English"}
+MODELS = {
+    ("sv", "light"): "KBLab/kb-whisper-base",
+    ("sv", "accurate"): "KBLab/kb-whisper-small",
+    ("en", "light"): "Systran/faster-whisper-base",
+    ("en", "accurate"): "Systran/faster-whisper-small",
+}
+MODEL_MB = {"light": 145, "accurate": 465}
+SPEECH_SR = 16000
+
+# Built-in lists, base64-encoded JSON so the source isn't a wall of slurs.
+# "word" matches exactly, "root*" matches any word starting with root.
+_BUILTIN = "eyJzbHVyc19lbiI6IFsibmlnZ2VyKiIsICJuaWdnYSoiLCAiZmFnZ290KiIsICJmYWciLCAiZmFncyIsICJmYWdneSIsICJyZXRhcmQqIiwgInRyYW5ueSIsICJ0cmFubmllcyIsICJjaGluayIsICJjaGlua3MiLCAic3BpYyIsICJzcGljcyIsICJraWtlIiwgImtpa2VzIiwgIndldGJhY2sqIiwgImJlYW5lcioiLCAiZ29vayIsICJnb29rcyIsICJwYWtpIiwgInBha2lzIiwgImR5a2UiLCAiZHlrZXMiLCAiY29vbiIsICJjb29ucyIsICJ0b3dlbGhlYWQqIiwgInJhZ2hlYWQqIiwgInNwYXoiLCAic3BhenoiXSwgInNsdXJzX3N2IjogWyJuZWdlcioiLCAibmVncmVyKiIsICJuZWdybyoiLCAic3ZhcnRpbmcqIiwgInN2YXJ0c2thbGwqIiwgImJsYXR0ZSoiLCAiYmxhdHRhcioiLCAiYsO2ZyoiLCAiZmpvbGwqIiwgIm1vbmdvIiwgIm1vbmdvbiIsICJtb25nb3QiLCAibW9uZ29zIiwgIm1vbmdvasOkdmVsIiwgIm1vbmdvbGlkKiIsICJlZnRlcmJsaXZlbiIsICJlZnRlcmJsaXZuYSIsICJlZnRlcmJsaXZldCIsICJjcHNrYWRhKiIsICJjcHNrYWRhZCoiLCAidGF0dGFyZSoiLCAiemlnZW5hcmrDpHZlbCoiLCAidHVya2rDpHZlbCoiLCAiaW52YW5kcmFyasOkdmVsKiIsICJsYXBwasOkdmVsKiIsICJob3J1bmdlKiJdLCAic3dlYXJzX2VuIjogWyJmdWNrKiIsICJtb3RoZXJmdWNrKiIsICJzaGl0IiwgInNoaXRzIiwgInNoaXR0eSIsICJzaGl0aGVhZCoiLCAiYnVsbHNoaXQiLCAiYml0Y2gqIiwgImN1bnQqIiwgImFzc2hvbGUqIiwgImJhc3RhcmQqIiwgImRpY2siLCAiZGlja2hlYWQqIiwgInB1c3N5IiwgIndob3JlKiIsICJzbHV0KiIsICJ0d2F0KiIsICJ3YW5rZXIqIiwgInByaWNrIiwgInByaWNrcyJdLCAic3dlYXJzX3N2IjogWyJqw6R2bGEiLCAiasOkdmxhciIsICJqw6R2ZWwiLCAiasOkdmxhcyIsICJoZWx2ZXRlKiIsICJmYW4iLCAiZmFhbiIsICJzYXRhbiIsICJmaXR0KiIsICJrdWsiLCAia3VrYXIiLCAia3VrZW4iLCAia3VraHV2dWQqIiwgImhvcmEiLCAiaG9yb3IiLCAiaG9yYW4iLCAia251bGwqIiwgInNraXQiLCAic2tpdHN0w7Z2ZWwqIiwgImFyc2xlKiIsICJyw7Z2aMOlbCoiLCAiZml0dGrDpHZlbCoiXX0="
+
+
+def builtin_lists() -> dict[str, list[str]]:
+    return json.loads(base64.b64decode(_BUILTIN).decode("utf-8"))
+
+
+# --------------------------------------------------------------------------- setup helpers
+def models_for(languages: list[str], quality: str) -> list[tuple[str, str]]:
+    return [(lang, MODELS[(lang, quality)]) for lang in languages if (lang, quality) in MODELS]
+
+
+def download_size_mb(languages: list[str], quality: str) -> int:
+    return MODEL_MB.get(quality, 145) * len(languages)
+
+
+def speech_deps_installed() -> bool:
+    return importlib.util.find_spec("faster_whisper") is not None
+
+
+def install_speech_deps(app_dir: Path) -> tuple[bool, str]:
+    """pip-install the speech packages into this app's environment (~150 MB)."""
+    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    py = Path(sys.executable)
+    if py.name.lower() == "pythonw.exe" and (py.parent / "python.exe").exists():
+        py = py.parent / "python.exe"
+    r = subprocess.run(
+        [str(py), "-m", "pip", "install", "--disable-pip-version-check", "-q", "-r",
+         str(app_dir / "requirements-speech.txt")],
+        capture_output=True, text=True, creationflags=flags,
+    )
+    importlib.invalidate_caches()
+    if r.returncode == 0:
+        # Tells run.bat to keep these packages installed/updated after app updates.
+        venv = Path(sys.prefix)
+        try:
+            (venv / "speech.enabled").write_text("1")
+            (venv / "speech.installed").write_bytes((app_dir / "requirements-speech.txt").read_bytes())
+        except OSError:
+            pass
+    return r.returncode == 0, (r.stdout + r.stderr)[-2000:]
+
+
+def models_dir(app_dir: Path) -> Path:
+    return app_dir / "models"
+
+
+def _model_folder(app_dir: Path, repo: str) -> Path:
+    return models_dir(app_dir) / ("models--" + repo.replace("/", "--"))
+
+
+def model_present(app_dir: Path, repo: str) -> bool:
+    return any(_model_folder(app_dir, repo).glob("snapshots/*/model.bin"))
+
+
+def folder_size_mb(path: Path) -> float:
+    total = 0
+    for root, _, files in os.walk(path):
+        for f in files:
+            try:
+                total += os.path.getsize(os.path.join(root, f))
+            except OSError:
+                pass
+    return total / 1e6
+
+
+def download_models(app_dir: Path, repos: list[str]) -> None:
+    from faster_whisper.utils import download_model
+
+    for repo in repos:
+        if not model_present(app_dir, repo):
+            download_model(repo, cache_dir=str(models_dir(app_dir)))
+
+
+# --------------------------------------------------------------------------- word matching
+_TOKEN = re.compile(r"[^\W_]+(?:-[^\W_]+)*", re.UNICODE)
+
+
+def mask(word: str) -> str:
+    return word if len(word) <= 2 else word[0] + "*" * (len(word) - 2) + word[-1]
+
+
+class WordMatcher:
+    def __init__(self, entries: list[str]):
+        self.exact: set[str] = set()
+        prefixes = set()
+        for e in entries:
+            e = e.strip().lower()
+            if not e:
+                continue
+            if e.endswith("*"):
+                prefixes.add(e[:-1])
+            else:
+                self.exact.add(e)
+        self.prefixes = tuple(sorted(prefixes))
+
+    def _match(self, tok: str) -> bool:
+        return tok in self.exact or (bool(self.prefixes) and tok.startswith(self.prefixes))
+
+    def find(self, text: str) -> list[str]:
+        words = [w.lower() for w in _TOKEN.findall(text)]
+        hits = []
+        for i, w in enumerate(words):
+            cands = [w, w.replace("-", ""), *w.split("-")]
+            if i + 1 < len(words):  # "svart skalle" -> "svartskalle" (checked last)
+                cands.append((w + words[i + 1]).replace("-", ""))
+            for c in cands:
+                if c and self._match(c):
+                    hits.append(c)
+                    break
+        return hits
+
+
+def build_matcher(app_dir: Path, languages: list[str], include_swears: bool) -> WordMatcher:
+    lists = builtin_lists()
+    entries: list[str] = []
+    for lang in languages:
+        entries += lists.get(f"slurs_{lang}", [])
+        if include_swears:
+            entries += lists.get(f"swears_{lang}", [])
+    custom = app_dir / "blocked_words.txt"
+    if not custom.exists():
+        custom.write_text(
+            "# Extra words for the slur filter, one per line.\n"
+            "#   word     matches that exact word\n"
+            "#   root*    matches any word starting with root (e.g. idiot* matches idioten)\n"
+            "#   -word    removes a built-in word (e.g. -coon), use the exact built-in spelling\n",
+            encoding="utf-8",
+        )
+    removed = set()
+    for line in custom.read_text(encoding="utf-8").splitlines():
+        line = line.split("#", 1)[0].strip().lower()
+        if line.startswith("-"):
+            removed.add(line[1:].strip())
+        elif line:
+            entries.append(line)
+    return WordMatcher([e for e in entries if e.lower() not in removed])
+
+
+# --------------------------------------------------------------------------- detector
+class SlurDetector:
+    """Feed it mic blocks; it calls on_hit(word, lang) from its own thread."""
+
+    def __init__(self, app_dir: Path, languages: list[str], quality: str, matcher: WordMatcher, on_hit, log):
+        self.app_dir = app_dir
+        self.languages = languages
+        self.quality = quality
+        self.matcher = matcher
+        self.on_hit = on_hit
+        self.log = log
+        self.status = "loading"
+        self.processed = 0
+        self.avg_proc = 0.0
+        self.threads = max(2, min(4, (os.cpu_count() or 4) // 4))
+        self._models: list[tuple[str, object]] = []
+        self._q: queue.Queue = queue.Queue()
+        self._stop = threading.Event()
+        self._resampler: Resampler | None = None
+        self._src_sr = None
+        # segmenter state
+        self._pre: deque[np.ndarray] = deque()
+        self._pre_len = 0
+        self._buf: list[np.ndarray] = []
+        self._buf_len = 0
+        self._silence = 0.0
+        self._voiced = 0.0
+        self._last_hits: set[str] = set()
+        self.enqueued = 0
+        self._prev_continued = False
+        self._thread = threading.Thread(target=self._run, daemon=True, name="slur-detector")
+
+    def start(self) -> None:
+        self._thread.start()
+
+    def stop(self) -> None:
+        self._stop.set()
+        self._q.put(None)
+
+    # ---- segmenter (called from the audio worker thread)
+    def feed(self, block: np.ndarray, sr: float, level_db: float, noise_floor: float) -> None:
+        if self.status != "ready":
+            return
+        if self._resampler is None or self._src_sr != sr:
+            self._resampler, self._src_sr = Resampler(sr, SPEECH_SR), sr
+        x = self._resampler.process(block)
+        dur = len(x) / SPEECH_SR
+        speaking = level_db > noise_floor + 10 and level_db > -60
+
+        if not self._buf:
+            self._pre.append(x)
+            self._pre_len += len(x)
+            while self._pre_len > 0.3 * SPEECH_SR and len(self._pre) > 1:
+                self._pre_len -= len(self._pre.popleft())
+            if speaking:
+                self._buf = list(self._pre)
+                self._buf_len = self._pre_len
+                self._pre.clear()
+                self._pre_len = 0
+                self._silence, self._voiced = 0.0, dur
+            return
+
+        self._buf.append(x)
+        self._buf_len += len(x)
+        if speaking:
+            self._silence = 0.0
+            self._voiced += dur
+        else:
+            self._silence += dur
+        length = self._buf_len / SPEECH_SR
+        if self._silence >= 0.5 or length >= 6.0:
+            audio = np.concatenate(self._buf)
+            keep_tail = length >= 6.0 and self._silence < 0.5
+            self._buf, self._buf_len = [], 0
+            if keep_tail:  # cut mid-speech: carry 0.5 s over so a word on the boundary isn't lost
+                tail = audio[-int(0.5 * SPEECH_SR):]
+                self._buf, self._buf_len = [tail], len(tail)
+            if self._voiced < 0.25:
+                keep_tail = False
+            if self._voiced >= 0.25:
+                if self._q.qsize() >= 3:
+                    try:
+                        self._q.get_nowait()
+                        self.log.warning("Slur detector falling behind; skipped a phrase")
+                    except queue.Empty:
+                        pass
+                self._q.put((audio, keep_tail))
+                self.enqueued += 1
+            self._voiced = 0.0
+
+    # ---- transcription thread
+    def _run(self) -> None:
+        try:
+            from faster_whisper import WhisperModel
+
+            for lang, repo in models_for(self.languages, self.quality):
+                m = WhisperModel(repo, device="cpu", compute_type="int8", cpu_threads=self.threads,
+                                 download_root=str(models_dir(self.app_dir)), local_files_only=True)
+                self._models.append((lang, m))
+            self.status = "ready"
+            self.log.info("Slur detector ready: %s, %s, %d CPU threads",
+                          "+".join(self.languages), self.quality, self.threads)
+        except Exception as e:
+            self.status = f"error: {e}"
+            self.log.exception("Slur detector failed to load")
+            return
+
+        while not self._stop.is_set():
+            item = self._q.get()
+            if item is None:
+                break
+            audio, continues = item
+            t0 = time.perf_counter()
+            found: list[tuple[str, str]] = []
+            for lang, model in self._models:
+                try:
+                    segs, _ = model.transcribe(audio, language=lang, beam_size=1, condition_on_previous_text=False,
+                                               without_timestamps=True, vad_filter=False)
+                    text = " ".join(s.text for s in segs if s.no_speech_prob < 0.6)
+                except Exception:
+                    self.log.exception("Transcription failed")
+                    continue
+                found += [(w, lang) for w in self.matcher.find(text)]
+            dt = time.perf_counter() - t0
+            self.processed += 1
+            self.avg_proc = dt if self.processed == 1 else 0.9 * self.avg_proc + 0.1 * dt
+
+            reported = set()
+            for word, lang in found:
+                # Same word from both models, or repeated by the 0.5 s overlap
+                # with the previous phrase: report once.
+                if word in reported or (self._prev_continued and word in self._last_hits):
+                    continue
+                reported.add(word)
+                try:
+                    self.on_hit(word, lang)
+                except Exception:
+                    self.log.exception("on_hit failed")
+            self._last_hits = {w for w, _ in found}
+            self._prev_continued = continues

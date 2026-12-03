@@ -1,0 +1,1286 @@
+"""
+Anger Management - listens to your microphone and beeps at you when you sound angry.
+Optionally catches slurs (Swedish/English) and bleeps them into a virtual mic.
+
+Run:  run.bat   (or  .venv\\Scripts\\python app.py)
+"""
+
+from __future__ import annotations
+
+import json
+import math
+import os
+import queue
+import subprocess
+import sys
+import threading
+import time
+import tkinter as tk
+import webbrowser
+from collections import deque
+from pathlib import Path
+from tkinter import filedialog, messagebox, ttk
+
+import numpy as np
+
+from anger_detector import AngerAnalyzer, Baseline, Reading
+from audio_io import DEFAULT_DEVICE, AudioEngine, find_device, guess_virtual_cable, list_devices
+from logbook import EventLog, fmt_duration, setup_logging
+from sounds import REF_SR, SoundLibrary
+import slur_detector as sd_mod
+import updater
+from version import UPDATE_BRANCH, UPDATE_REPO, VERSION
+
+APP_DIR = Path(__file__).resolve().parent
+SETTINGS_PATH = APP_DIR / "settings.json"
+LOG_DIR = APP_DIR / "logs"
+CALIBRATION_SECONDS = 8
+HISTORY_SECONDS = 30
+HYSTERESIS = 8.0
+GATE_TAIL = 0.30
+OFF = "Off"
+VB_CABLE_URL = "https://vb-audio.com/Cable/"
+
+DEFAULTS = {
+    "setup_done": False,
+    "threshold": 65.0,
+    "calm_seconds": 2.0,
+    "device": DEFAULT_DEVICE,
+    "speaker_device": DEFAULT_DEVICE,
+    "sound": "Beep",
+    "volume": 60,
+    "escalate": True,
+    "gate": True,
+    "anger_to_speakers": True,
+    "anger_to_vmic": False,
+    "vmic_enabled": False,
+    "vmic_device": "",
+    "slur_enabled": False,
+    "slur_languages": ["sv"],
+    "slur_quality": "light",
+    "slur_swears": False,
+    "slur_bleep": True,
+    "slur_to_vmic": True,
+    "slur_to_speakers": False,
+    "slur_sound": "Censor bleep",
+    "slur_triggers_alarm": False,
+    "always_on_top": False,
+    "geometry": "",
+    "baseline": {},
+    "last_update_check": 0,
+}
+
+BG, PANEL, FG, DIM = "#1e1f24", "#2a2c33", "#e8e8ea", "#9a9ca5"
+GREEN, YELLOW, RED, BLUE = "#3ecf6e", "#f2c94c", "#eb5757", "#5aa9e6"
+
+
+def lerp_color(a: str, b: str, t: float) -> str:
+    t = max(0.0, min(1.0, t))
+    ca = [int(a[i : i + 2], 16) for i in (1, 3, 5)]
+    cb = [int(b[i : i + 2], 16) for i in (1, 3, 5)]
+    return "#" + "".join(f"{round(x + (y - x) * t):02x}" for x, y in zip(ca, cb))
+
+
+def score_color(s: float) -> str:
+    return lerp_color(GREEN, YELLOW, s / 50) if s < 50 else lerp_color(YELLOW, RED, (s - 50) / 40)
+
+
+def open_path(p: Path) -> None:
+    try:
+        os.startfile(str(p))  # type: ignore[attr-defined]
+    except Exception:
+        pass
+
+
+# --------------------------------------------------------------------------- start with Windows
+def _startup_shortcut() -> Path:
+    return Path(os.environ.get("APPDATA", "")) / "Microsoft/Windows/Start Menu/Programs/Startup/Anger Management.lnk"
+
+
+def startup_enabled() -> bool:
+    return _startup_shortcut().exists()
+
+
+def set_startup(enabled: bool) -> None:
+    link = _startup_shortcut()
+    if not enabled:
+        link.unlink(missing_ok=True)
+        return
+    pythonw = APP_DIR / ".venv" / "Scripts" / "pythonw.exe"
+    env = dict(os.environ, AM_LINK=str(link), AM_TARGET=str(pythonw),
+               AM_ARGS=f'"{APP_DIR / "app.py"}" --minimized', AM_DIR=str(APP_DIR))
+    ps = ("$s=(New-Object -ComObject WScript.Shell).CreateShortcut($env:AM_LINK);"
+          "$s.TargetPath=$env:AM_TARGET;$s.Arguments=$env:AM_ARGS;$s.WorkingDirectory=$env:AM_DIR;$s.Save()")
+    subprocess.run(["powershell", "-NoProfile", "-Command", ps], env=env, check=True,
+                   creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+
+
+# --------------------------------------------------------------------------- alarm
+class AlarmController(threading.Thread):
+    """Plays the anger alarm (repeating, escalating) and one-shot sounds (slur bleeps, previews)."""
+
+    def __init__(self, engine: AudioEngine, library: SoundLibrary):
+        super().__init__(daemon=True, name="alarm")
+        self.engine, self.library = engine, library
+        self.active = False
+        self.intensity = 0.0
+        self.muted = False
+        self.sound = "Beep"
+        self.escalate = True
+        self.volume = 0.6
+        self.to_speakers = True
+        self.to_vmic = False
+        self.gate = True
+        self.gate_until = 0.0
+        self._shots: queue.Queue = queue.Queue()
+        self._stop = threading.Event()
+
+    def play_once(self, name: str, speakers: bool = True, vmic: bool = False, intensity: float = 0.5) -> None:
+        self._shots.put((name, speakers, vmic, intensity))
+
+    def _play(self, clip: np.ndarray, speakers: bool, vmic: bool) -> float:
+        sp, vm = self.engine.sinks()
+        dur = len(clip) / REF_SR
+        if speakers and sp is not None:
+            sp.play(clip, self.volume)
+            if self.gate:
+                self.gate_until = max(self.gate_until, time.monotonic() + dur + sp.latency + GATE_TAIL)
+        if vmic and vm is not None:
+            vm.play(clip, self.volume)
+        return dur
+
+    def _stop_clips(self) -> None:
+        for s in self.engine.sinks():
+            if s is not None:
+                s.stop()
+
+    def run(self) -> None:
+        was_active = False
+        while not self._stop.is_set():
+            try:
+                name, sp, vm, i = self._shots.get_nowait()
+                clip, _ = self.library.render(name, i, escalate=False)
+                self._stop.wait(self._play(clip, sp, vm))
+                continue
+            except queue.Empty:
+                pass
+            if self.active and not self.muted:
+                was_active = True
+                clip, gap = self.library.render(self.sound, self.intensity, self.escalate)
+                deadline = time.monotonic() + self._play(clip, self.to_speakers, self.to_vmic) + gap
+                while time.monotonic() < deadline and not self._stop.is_set():
+                    if not self.active or self.muted:
+                        self._stop_clips()
+                        break
+                    if not self._shots.empty():
+                        break
+                    self._stop.wait(0.02)
+            else:
+                if was_active:
+                    self._stop_clips()
+                    was_active = False
+                self._stop.wait(0.03)
+
+    def stop(self) -> None:
+        self._stop.set()
+
+
+# --------------------------------------------------------------------------- UI helpers
+def style_setup(root: tk.Misc) -> None:
+    style = ttk.Style(root)
+    style.theme_use("clam")
+    style.configure(".", background=BG, foreground=FG, fieldbackground=PANEL, bordercolor=PANEL, lightcolor=PANEL, darkcolor=PANEL)
+    style.configure("TFrame", background=BG)
+    style.configure("Panel.TFrame", background=PANEL)
+    style.configure("TLabel", background=BG, foreground=FG)
+    style.configure("Dim.TLabel", foreground=DIM)
+    style.configure("Head.TLabel", font=("Segoe UI", 15, "bold"))
+    for w in ("TCheckbutton", "TRadiobutton"):
+        style.configure(w, background=BG, foreground=FG, indicatorbackground=PANEL, indicatorforeground=FG, upperbordercolor=DIM, lowerbordercolor=DIM)
+        style.map(w, background=[("active", BG)],
+                  indicatorbackground=[("disabled", BG), ("selected", BLUE), ("active", "#3a3d46")],
+                  indicatorforeground=[("selected", "#ffffff")], foreground=[("disabled", DIM)])
+    style.configure("TButton", background=PANEL, foreground=FG, padding=(10, 5), borderwidth=0)
+    style.map("TButton", background=[("active", "#3a3d46"), ("disabled", BG)], foreground=[("disabled", DIM)])
+    style.configure("Accent.TButton", background="#3d6fd1")
+    style.map("Accent.TButton", background=[("active", "#4b7fe0")])
+    style.configure("Horizontal.TScale", background=BG, troughcolor=PANEL)
+    style.configure("TCombobox", fieldbackground=PANEL, background=PANEL, foreground=FG, arrowcolor=FG)
+    style.map("TCombobox", fieldbackground=[("readonly", PANEL)], foreground=[("readonly", FG)])
+    style.configure("TNotebook", background=BG, borderwidth=0)
+    style.configure("TNotebook.Tab", background=PANEL, foreground=DIM, padding=(12, 5))
+    style.map("TNotebook.Tab", background=[("selected", "#3a3d46")], foreground=[("selected", FG)])
+    style.configure("Treeview", background=PANEL, fieldbackground=PANEL, foreground=FG, rowheight=22)
+    style.configure("Treeview.Heading", background="#3a3d46", foreground=FG)
+    root.option_add("*TCombobox*Listbox.background", PANEL)
+    root.option_add("*TCombobox*Listbox.foreground", FG)
+
+
+def wrap_label(parent, text: str, style: str = "Dim.TLabel", width: int = 560) -> ttk.Label:
+    return ttk.Label(parent, text=text, style=style, wraplength=width, justify="left")
+
+
+def device_names(kind: str, extra_first: list[str]) -> list[str]:
+    try:
+        return extra_first + [n for _, n in list_devices(kind)]
+    except Exception:
+        return extra_first
+
+
+# --------------------------------------------------------------------------- setup guide
+class SetupWizard(tk.Toplevel):
+    """First-run guide. Nothing heavy (speech models) is installed unless chosen here."""
+
+    def __init__(self, app: "App"):
+        super().__init__(app.root)
+        self.app = app
+        s = app.settings
+        self.title("Anger Management - Setup")
+        self.configure(bg=BG)
+        self.geometry("640x540")
+        self.resizable(False, False)
+        self.transient(app.root)
+        self.protocol("WM_DELETE_WINDOW", self._cancel)
+
+        self.v_device = tk.StringVar(value=s["device"])
+        self.v_slur = tk.StringVar(value="yes" if s["slur_enabled"] else "no")
+        langs = s["slur_languages"]
+        self.v_lang = tk.StringVar(value="both" if len(langs) > 1 else (langs[0] if langs else "sv"))
+        self.v_quality = tk.StringVar(value=s["slur_quality"])
+        self.v_swears = tk.BooleanVar(value=s["slur_swears"])
+        self.v_sound = tk.StringVar(value=s["sound"])
+        self.v_vmic = tk.StringVar(value="yes" if s["vmic_enabled"] else "no")
+        self.v_vmic_dev = tk.StringVar(value=s["vmic_device"] or guess_virtual_cable() or "")
+        self.v_anger_vmic = tk.BooleanVar(value=s["anger_to_vmic"])
+        self.v_slur_vmic = tk.BooleanVar(value=s["slur_to_vmic"])
+        self.v_calibrate = tk.BooleanVar(value=not app.baseline.calibrated)
+
+        self.body = ttk.Frame(self, padding=(24, 20, 24, 0))
+        self.body.pack(fill="both", expand=True)
+        nav = ttk.Frame(self, padding=(24, 12))
+        nav.pack(fill="x", side="bottom")
+        self.step_label = ttk.Label(nav, style="Dim.TLabel")
+        self.step_label.pack(side="left")
+        self.next_btn = ttk.Button(nav, text="Next", style="Accent.TButton", command=self._next)
+        self.next_btn.pack(side="right")
+        self.back_btn = ttk.Button(nav, text="Back", command=self._back)
+        self.back_btn.pack(side="right", padx=8)
+
+        self.pages = [self._page_welcome, self._page_slurs, self._page_sound, self._page_done]
+        self.page = 0
+        self._show()
+        self.grab_set()
+
+    def _clear(self):
+        for w in self.body.winfo_children():
+            w.destroy()
+
+    def _show(self):
+        self._clear()
+        self.pages[self.page]()
+        self.step_label.configure(text=f"Step {self.page + 1} of {len(self.pages)}")
+        self.back_btn.state(["!disabled"] if self.page else ["disabled"])
+        self.next_btn.configure(text="Finish" if self.page == len(self.pages) - 1 else "Next")
+
+    def _next(self):
+        if self.page == len(self.pages) - 1:
+            self._finish()
+        else:
+            self.page += 1
+            self._show()
+
+    def _back(self):
+        self.page = max(0, self.page - 1)
+        self._show()
+
+    # ---- pages
+    def _page_welcome(self):
+        b = self.body
+        ttk.Label(b, text="Welcome to Anger Management", style="Head.TLabel").pack(anchor="w")
+        wrap_label(b, "This app listens to your microphone and beeps at you when you start sounding angry. "
+                      "The beeping gets faster the angrier you sound and stops once you calm down.\n\n"
+                      "Everything happens on this computer. Audio is never recorded, saved or uploaded.").pack(anchor="w", pady=(8, 18))
+        ttk.Label(b, text="Which microphone do you use?").pack(anchor="w")
+        cb = ttk.Combobox(b, textvariable=self.v_device, state="readonly", width=60,
+                          values=device_names("input", [DEFAULT_DEVICE]))
+        cb.pack(anchor="w", pady=6)
+
+    def _page_slurs(self):
+        b = self.body
+        ttk.Label(b, text="Slur recognition", style="Head.TLabel").pack(anchor="w")
+        wrap_label(b, "Optionally, the app can recognise slurs in what you say and bleep when you use one. "
+                      "Speech is turned into text, checked against a word list and immediately thrown away. "
+                      "Nothing you say is saved.").pack(anchor="w", pady=(8, 12))
+        ttk.Label(b, text="Do you want slur recognition?").pack(anchor="w")
+        row = ttk.Frame(b)
+        row.pack(anchor="w", pady=(4, 10))
+        opts = ttk.Frame(b)
+        for val, txt in (("no", "No (lightest)"), ("yes", "Yes")):
+            ttk.Radiobutton(row, text=txt, value=val, variable=self.v_slur, command=lambda: self._toggle(opts)).pack(side="left", padx=(0, 16))
+        opts.pack(anchor="w", fill="x")
+
+        ttk.Label(opts, text="Language spoken").pack(anchor="w")
+        r1 = ttk.Frame(opts)
+        r1.pack(anchor="w", pady=(2, 8))
+        for val, txt in (("sv", "Swedish"), ("en", "English"), ("both", "Both")):
+            ttk.Radiobutton(r1, text=txt, value=val, variable=self.v_lang, command=self._update_info).pack(side="left", padx=(0, 16))
+        ttk.Label(opts, text="Accuracy").pack(anchor="w")
+        r2 = ttk.Frame(opts)
+        r2.pack(anchor="w", pady=(2, 8))
+        for val, txt in (("light", "Light (recommended)"), ("accurate", "Accurate (uses ~3x more CPU)")):
+            ttk.Radiobutton(r2, text=txt, value=val, variable=self.v_quality, command=self._update_info).pack(side="left", padx=(0, 16))
+        ttk.Checkbutton(opts, text="Also catch swear words", variable=self.v_swears).pack(anchor="w", pady=(0, 8))
+        self.info = wrap_label(opts, "")
+        self.info.pack(anchor="w")
+        self._update_info()
+        self._toggle(opts)
+
+    def _toggle(self, frame):
+        state = ["!disabled"] if self.v_slur.get() == "yes" else ["disabled"]
+
+        def walk(w):
+            for c in w.winfo_children():
+                try:
+                    c.state(state)
+                except Exception:
+                    pass
+                walk(c)
+        walk(frame)
+
+    def _langs(self) -> list[str]:
+        v = self.v_lang.get()
+        return ["sv", "en"] if v == "both" else [v]
+
+    def _update_info(self):
+        quality = self.v_quality.get()
+        missing = [r for _, r in sd_mod.models_for(self._langs(), quality) if not sd_mod.model_present(APP_DIR, r)]
+        mb = sd_mod.MODEL_MB[quality] * len(missing)
+        per = {"light": 0.5, "accurate": 1.8}[quality] * len(self._langs())
+        extra = "" if sd_mod.speech_deps_installed() else " plus ~150 MB of speech software"
+        if mb or extra:
+            dl = f"One-time download: about {mb} MB{extra}." if mb else f"One-time download:{extra}."
+        else:
+            dl = "Already downloaded."
+        self.info.configure(text=f"Runs on the processor only and never uses the graphics card. It only works while "
+                                 f"you're talking (about {per:.1f} s of CPU per sentence) and is idle the rest of the time.\n{dl}")
+
+    def _page_sound(self):
+        b = self.body
+        ttk.Label(b, text="Bleeps and voice chat", style="Head.TLabel").pack(anchor="w")
+        ttk.Label(b, text="Alarm sound when you get angry").pack(anchor="w", pady=(10, 0))
+        row = ttk.Frame(b)
+        row.pack(anchor="w", pady=4)
+        ttk.Combobox(row, textvariable=self.v_sound, state="readonly", width=24, values=self.app.library.names()).pack(side="left")
+        ttk.Button(row, text="Preview", command=lambda: self.app.preview_sound(self.v_sound.get())).pack(side="left", padx=8)
+        wrap_label(b, "You can add your own MP3s later on the Sound tab.").pack(anchor="w")
+
+        ttk.Label(b, text="Should people in voice chat (Discord, Teams...) hear the bleeps too?").pack(anchor="w", pady=(18, 0))
+        r = ttk.Frame(b)
+        r.pack(anchor="w", pady=4)
+        opts = ttk.Frame(b)
+        for val, txt in (("no", "No, only me"), ("yes", "Yes")):
+            ttk.Radiobutton(r, text=txt, value=val, variable=self.v_vmic, command=lambda: self._toggle(opts)).pack(side="left", padx=(0, 16))
+        opts.pack(anchor="w", fill="x")
+        wrap_label(opts, "This needs a free virtual audio cable such as VB-Cable. The app sends your voice plus the "
+                         "bleeps into it, and you pick the cable (\"CABLE Output\") as your microphone in the chat app.").pack(anchor="w")
+        rr = ttk.Frame(opts)
+        rr.pack(anchor="w", pady=6)
+        ttk.Label(rr, text="Virtual cable:").pack(side="left")
+        ttk.Combobox(rr, textvariable=self.v_vmic_dev, state="readonly", width=40,
+                     values=device_names("output", [])).pack(side="left", padx=6)
+        ttk.Button(rr, text="Get VB-Cable", command=lambda: webbrowser.open(VB_CABLE_URL)).pack(side="left")
+        ttk.Label(opts, text="Send to voice chat:").pack(anchor="w", pady=(6, 0))
+        ttk.Checkbutton(opts, text="Anger alarm", variable=self.v_anger_vmic).pack(anchor="w")
+        cb = ttk.Checkbutton(opts, text="Slur bleeps", variable=self.v_slur_vmic)
+        cb.pack(anchor="w")
+        self._toggle(opts)
+        if self.v_slur.get() != "yes":
+            cb.state(["disabled"])
+
+    def _page_done(self):
+        b = self.body
+        ttk.Label(b, text="All set", style="Head.TLabel").pack(anchor="w")
+        lines = ["Microphone: " + self.v_device.get()]
+        if self.v_slur.get() == "yes":
+            lang = {"sv": "Swedish", "en": "English", "both": "Swedish + English"}[self.v_lang.get()]
+            lines.append(f"Slur recognition: on ({lang}, {self.v_quality.get()})")
+            if not self._models_ready():
+                lines.append(f"    The speech model (~{sd_mod.download_size_mb(self._langs(), self.v_quality.get())} MB) "
+                             "downloads in the background after you click Finish.")
+        else:
+            lines.append("Slur recognition: off")
+        lines.append("Voice chat bleeps: " + ("on, via " + self.v_vmic_dev.get() if self.v_vmic.get() == "yes" else "off"))
+        wrap_label(b, "\n".join(lines), style="TLabel").pack(anchor="w", pady=(10, 18))
+        ttk.Checkbutton(b, text=f"Calibrate my voice after setup ({CALIBRATION_SECONDS} s of reading aloud in a normal voice)",
+                        variable=self.v_calibrate).pack(anchor="w")
+        wrap_label(b, "Calibration teaches the app what your calm voice sounds like. It makes detection much more accurate.").pack(anchor="w", pady=4)
+        wrap_label(b, "You can change all of this later, or run this guide again from the App tab.").pack(anchor="w", pady=(18, 0))
+
+    def _models_ready(self) -> bool:
+        return sd_mod.speech_deps_installed() and all(
+            sd_mod.model_present(APP_DIR, r) for _, r in sd_mod.models_for(self._langs(), self.v_quality.get()))
+
+    def _finish(self):
+        s = self.app.settings
+        if self.v_vmic.get() == "yes" and not self.v_vmic_dev.get():
+            messagebox.showwarning("Setup", "Pick the virtual cable device, or choose \"No, only me\".", parent=self)
+            return
+        s.update(
+            setup_done=True,
+            device=self.v_device.get(),
+            slur_enabled=self.v_slur.get() == "yes",
+            slur_languages=self._langs(),
+            slur_quality=self.v_quality.get(),
+            slur_swears=self.v_swears.get(),
+            sound=self.v_sound.get(),
+            vmic_enabled=self.v_vmic.get() == "yes",
+            vmic_device=self.v_vmic_dev.get(),
+            anger_to_vmic=self.v_anger_vmic.get(),
+            slur_to_vmic=self.v_slur_vmic.get(),
+        )
+        self.app.log.info("Setup finished: slurs=%s %s %s, vmic=%s", s["slur_enabled"], s["slur_languages"], s["slur_quality"], s["vmic_enabled"])
+        calibrate = self.v_calibrate.get()
+        self.grab_release()
+        self.destroy()
+        self.app.apply_settings(restart_audio=True)
+        if calibrate:
+            self.app.root.after(600, self.app.calibrate)
+
+    def _cancel(self):
+        if not self.app.settings["setup_done"]:
+            if not messagebox.askyesno("Setup", "Skip setup and use the defaults (no slur recognition)?", parent=self):
+                return
+            self.app.settings["setup_done"] = True
+            self.app.save_settings()
+        self.grab_release()
+        self.destroy()
+        if not self.app.engine.running:
+            self.app.apply_settings(restart_audio=True)
+
+
+# --------------------------------------------------------------------------- history window
+class HistoryWindow(tk.Toplevel):
+    def __init__(self, app: "App"):
+        super().__init__(app.root)
+        self.title("Anger Management - History")
+        self.configure(bg=BG)
+        self.geometry("620x520")
+        f = ttk.Frame(self, padding=14)
+        f.pack(fill="both", expand=True)
+        ttk.Label(f, text="Last 14 days", style="Head.TLabel").pack(anchor="w")
+        days = ttk.Treeview(f, columns=("eps", "time", "peak", "slurs"), show="tree headings", height=7)
+        days.heading("#0", text="Date")
+        for c, t, w in (("eps", "Anger episodes", 110), ("time", "Time beeping", 110), ("peak", "Peak", 60), ("slurs", "Slurs", 60)):
+            days.heading(c, text=t)
+            days.column(c, width=w, anchor="center")
+        days.column("#0", width=110)
+        days.pack(fill="x", pady=(6, 14))
+        for d in app.events.daily_summary():
+            days.insert("", "end", text=d["date"], values=(d["episodes"], fmt_duration(d["anger_seconds"]), f"{d['peak']:.0f}", d["slurs"]))
+
+        ttk.Label(f, text="Recent events", style="Head.TLabel").pack(anchor="w")
+        ev = ttk.Treeview(f, columns=("type", "dur", "peak", "detail"), show="tree headings")
+        ev.heading("#0", text="When")
+        for c, t, w in (("type", "Type", 70), ("dur", "Duration", 80), ("peak", "Peak", 60), ("detail", "Detail", 200)):
+            ev.heading(c, text=t)
+            ev.column(c, width=w, anchor="center" if c != "detail" else "w")
+        ev.column("#0", width=140)
+        ev.pack(fill="both", expand=True, pady=6)
+        for r in reversed(app.events.rows()[-300:]):
+            dur = fmt_duration(float(r["duration_s"])) if r.get("duration_s") else ""
+            ev.insert("", "end", text=f"{r['date']} {r['time']}", values=(r["type"], dur, r.get("peak", ""), r.get("detail", "")))
+        bar = ttk.Frame(f)
+        bar.pack(fill="x", pady=(8, 0))
+        ttk.Button(bar, text="Open logs folder", command=lambda: open_path(LOG_DIR)).pack(side="left")
+        ttk.Button(bar, text="Close", command=self.destroy).pack(side="right")
+
+
+# --------------------------------------------------------------------------- main app
+class App:
+    def __init__(self, root: tk.Tk, minimized: bool = False):
+        self.root = root
+        self.log = setup_logging(LOG_DIR)
+        self.log.info("Starting Anger Management %s", VERSION)
+        self.events = EventLog(LOG_DIR, self.log)
+        self.settings = self._load_settings()
+        self.baseline = Baseline.from_dict(self.settings.get("baseline") or {})
+        self.library = SoundLibrary(APP_DIR / "sounds")
+        self.engine = AudioEngine(self.log)
+        self.engine.on_block = self._on_block
+        self.alarm = AlarmController(self.engine, self.library)
+        self.alarm.start()
+
+        self.analyzer: AngerAnalyzer | None = None
+        self.detector: sd_mod.SlurDetector | None = None
+        self.slur_status = "off"
+        self._slur_job = 0
+        self._latest: tuple[Reading, bool] | None = None
+        self._lock = threading.Lock()
+        self.history: deque[tuple[float, float]] = deque()
+        self.alarming = False
+        self._calm_since: float | None = None
+        self._calib_end: float | None = None
+        self._slur_flash: tuple[float, str] | None = None
+        self._restart_at = 0.0
+        self._save_job = None
+        self._update_info: tuple[str, str] | None = None   # (version, source)
+        self._applying = False
+
+        root.title("Anger Management")
+        root.configure(bg=BG)
+        root.minsize(660, 640)
+        if self.settings["geometry"]:
+            try:
+                root.geometry(self.settings["geometry"])
+            except Exception:
+                pass
+        style_setup(root)
+        self._build_ui()
+        root.protocol("WM_DELETE_WINDOW", self._quit)
+        root.bind("<Configure>", lambda e: self._layout_meter() if e.widget is self.meter else None, add="+")
+        if minimized:
+            root.iconify()
+
+        self.root.after(80, self._tick)
+        if self.settings["setup_done"]:
+            self.root.after(150, lambda: self.apply_settings(restart_audio=True))
+        else:
+            self.root.after(250, lambda: SetupWizard(self))
+        self.root.after(3000, self._auto_check_update)
+
+    # ---------------------------------------------------------------- settings
+    def _load_settings(self) -> dict:
+        s = dict(DEFAULTS)
+        try:
+            saved = json.loads(SETTINGS_PATH.read_text(encoding="utf-8"))
+            s.update({k: v for k, v in saved.items() if k in DEFAULTS})
+        except Exception:
+            pass
+        # Saved device names may be truncated (MME) or from an older version: map to current names.
+        for key, kind in (("device", "input"), ("speaker_device", "output"), ("vmic_device", "output")):
+            name = s[key]
+            if name and name not in (DEFAULT_DEVICE, OFF):
+                try:
+                    idx = find_device(name, kind)
+                    match = [n for i, n in list_devices(kind) if i == idx]
+                    if match:
+                        s[key] = match[0]
+                except Exception:
+                    pass
+        return s
+
+    def save_settings(self) -> None:
+        self._save_job = None
+        self.settings["baseline"] = (self.analyzer.baseline if self.analyzer else self.baseline).to_dict()
+        if self.root.state() == "normal":
+            self.settings["geometry"] = self.root.geometry()
+        try:
+            SETTINGS_PATH.write_text(json.dumps(self.settings, indent=2), encoding="utf-8")
+        except Exception:
+            self.log.exception("Couldn't save settings")
+
+    def _save_soon(self) -> None:
+        if self._save_job is None:
+            self._save_job = self.root.after(600, self.save_settings)
+
+    def _var(self, key: str, kind=tk.StringVar, on_change=None):
+        """A tk variable bound to settings[key]."""
+        v = kind(value=self.settings[key])
+
+        def changed(*_):
+            try:
+                self.settings[key] = v.get()
+            except tk.TclError:
+                return
+            self._push_live_settings()
+            self._save_soon()
+            if on_change and not self._applying:
+                on_change()
+        v.trace_add("write", changed)
+        return v
+
+    def _push_live_settings(self) -> None:
+        """Settings that take effect immediately (read by other threads as plain values)."""
+        s, a = self.settings, self.alarm
+        a.sound = s["sound"]
+        a.volume = s["volume"] / 100
+        a.escalate = s["escalate"]
+        a.gate = s["gate"]
+        a.to_speakers = s["anger_to_speakers"]
+        a.to_vmic = s["anger_to_vmic"] and s["vmic_enabled"]
+        self.root.attributes("-topmost", bool(s["always_on_top"]))
+
+    def apply_settings(self, restart_audio: bool = False) -> None:
+        """Re-read everything from self.settings (after setup, or when devices change)."""
+        self._applying = True
+        try:
+            for key, var in self.vars.items():
+                if var.get() != self.settings[key]:
+                    var.set(self.settings[key])
+        finally:
+            self._applying = False
+        langs = self.settings["slur_languages"]
+        self.v_slur_lang.set("both" if len(langs) > 1 else langs[0])
+        self._refresh_sound_lists()
+        self._push_live_settings()
+        self.save_settings()
+        if restart_audio:
+            self.start_audio()
+        self._sync_slur_detector()
+
+    # ---------------------------------------------------------------- layout
+    def _build_ui(self) -> None:
+        r = self.root
+        self.banner = tk.Frame(r, bg="#24406e")
+        self.banner_label = tk.Label(self.banner, bg="#24406e", fg=FG, font=("Segoe UI", 10))
+        self.banner_label.pack(side="left", padx=12, pady=6)
+        self.banner_btn = ttk.Button(self.banner, text="Install update", command=self.install_available_update)
+        self.banner_btn.pack(side="right", padx=8, pady=4)
+
+        self.status_label = tk.Label(r, text="Starting...", font=("Segoe UI", 26, "bold"), bg=BG, fg=FG)
+        self.status_label.pack(pady=(12, 0))
+        self.sub_label = tk.Label(r, text="", font=("Segoe UI", 11), bg=BG, fg=DIM)
+        self.sub_label.pack()
+
+        self.meter = tk.Canvas(r, height=44, bg=BG, highlightthickness=0)
+        self.meter.pack(fill="x", padx=16, pady=(10, 4))
+        self.graph = tk.Canvas(r, height=110, bg=PANEL, highlightthickness=0)
+        self.graph.pack(fill="both", expand=True, padx=16, pady=(4, 4))
+        self._graph_line = self._graph_thr = self._graph_label = None
+
+        info = ttk.Frame(r)
+        info.pack(fill="x", padx=16)
+        self.details = ttk.Label(info, style="Dim.TLabel", font=("Consolas", 9))
+        self.details.pack(side="left")
+        self.stats_label = ttk.Label(r, style="Dim.TLabel")
+        self.stats_label.pack(anchor="w", padx=16, pady=(2, 0))
+
+        btns = ttk.Frame(r)
+        btns.pack(fill="x", padx=16, pady=8)
+        self.listen_btn = ttk.Button(btns, text="Stop listening", command=self.toggle_listening)
+        self.listen_btn.pack(side="left")
+        self.calib_btn = ttk.Button(btns, text="Calibrate my voice", command=self.calibrate)
+        self.calib_btn.pack(side="left", padx=6)
+        ttk.Button(btns, text="History", command=lambda: HistoryWindow(self)).pack(side="left")
+        self.v_muted = tk.BooleanVar(value=False)
+        ttk.Checkbutton(btns, text="Mute alarm", variable=self.v_muted,
+                        command=lambda: setattr(self.alarm, "muted", self.v_muted.get())).pack(side="right")
+
+        nb = ttk.Notebook(r)
+        nb.pack(fill="x", padx=16, pady=(0, 14))
+        self.vars: dict[str, tk.Variable] = {}
+        V = self.vars
+        S, B, D = tk.StringVar, tk.BooleanVar, tk.DoubleVar
+        restart = lambda: self.root.after(10, self.start_audio)
+        resync = lambda: self.root.after(10, self._sync_slur_detector)
+
+        # Detection tab
+        t = ttk.Frame(nb, padding=12)
+        nb.add(t, text="Detection")
+        t.columnconfigure(1, weight=1)
+        ttk.Label(t, text="Microphone").grid(row=0, column=0, sticky="w")
+        V["device"] = self._var("device", S, restart)
+        self.mic_box = ttk.Combobox(t, textvariable=V["device"], state="readonly")
+        self.mic_box.grid(row=0, column=1, columnspan=2, sticky="ew", padx=8)
+        ttk.Label(t, text="Anger threshold").grid(row=1, column=0, sticky="w", pady=(8, 0))
+        V["threshold"] = self._var("threshold", D)
+        ttk.Scale(t, from_=20, to=95, variable=V["threshold"]).grid(row=1, column=1, sticky="ew", padx=8, pady=(8, 0))
+        self.thr_label = ttk.Label(t, width=5)
+        self.thr_label.grid(row=1, column=2, pady=(8, 0))
+        ttk.Label(t, text="Calm-down time").grid(row=2, column=0, sticky="w", pady=(6, 0))
+        V["calm_seconds"] = self._var("calm_seconds", D)
+        ttk.Scale(t, from_=0.5, to=6, variable=V["calm_seconds"]).grid(row=2, column=1, sticky="ew", padx=8, pady=(6, 0))
+        self.calm_label = ttk.Label(t, width=5)
+        self.calm_label.grid(row=2, column=2, pady=(6, 0))
+        V["gate"] = self._var("gate", B)
+        ttk.Checkbutton(t, text="Ignore the mic while the alarm plays on speakers (stops it hearing itself; turn off if you use headphones)",
+                        variable=V["gate"]).grid(row=3, column=0, columnspan=3, sticky="w", pady=(8, 0))
+
+        # Sound tab
+        t = ttk.Frame(nb, padding=12)
+        nb.add(t, text="Sound")
+        t.columnconfigure(1, weight=1)
+        ttk.Label(t, text="Alarm sound").grid(row=0, column=0, sticky="w")
+        V["sound"] = self._var("sound", S)
+        self.sound_box = ttk.Combobox(t, textvariable=V["sound"], state="readonly")
+        self.sound_box.grid(row=0, column=1, sticky="ew", padx=8)
+        sb = ttk.Frame(t)
+        sb.grid(row=0, column=2)
+        ttk.Button(sb, text="Preview", command=lambda: self.preview_sound(self.settings["sound"])).pack(side="left")
+        ttk.Button(sb, text="Add MP3...", command=self.add_sound_file).pack(side="left", padx=(6, 0))
+        ttk.Label(t, text="Volume").grid(row=1, column=0, sticky="w", pady=(8, 0))
+        V["volume"] = self._var("volume", D)
+        ttk.Scale(t, from_=0, to=100, variable=V["volume"]).grid(row=1, column=1, sticky="ew", padx=8, pady=(8, 0))
+        self.vol_label = ttk.Label(t, width=5)
+        self.vol_label.grid(row=1, column=2, pady=(8, 0))
+        ttk.Label(t, text="Speakers").grid(row=2, column=0, sticky="w", pady=(8, 0))
+        V["speaker_device"] = self._var("speaker_device", S, restart)
+        self.spk_box = ttk.Combobox(t, textvariable=V["speaker_device"], state="readonly")
+        self.spk_box.grid(row=2, column=1, columnspan=2, sticky="ew", padx=8, pady=(8, 0))
+        row = ttk.Frame(t)
+        row.grid(row=3, column=0, columnspan=3, sticky="w", pady=(8, 0))
+        V["escalate"] = self._var("escalate", B)
+        ttk.Checkbutton(row, text="Get faster and higher the angrier I am", variable=V["escalate"]).pack(side="left")
+        ttk.Label(row, text="   Play alarm on:").pack(side="left")
+        V["anger_to_speakers"] = self._var("anger_to_speakers", B)
+        ttk.Checkbutton(row, text="Speakers", variable=V["anger_to_speakers"]).pack(side="left", padx=4)
+        V["anger_to_vmic"] = self._var("anger_to_vmic", B)
+        ttk.Checkbutton(row, text="Voice chat", variable=V["anger_to_vmic"]).pack(side="left")
+
+        # Slurs tab
+        t = ttk.Frame(nb, padding=12)
+        nb.add(t, text="Slurs")
+        t.columnconfigure(1, weight=1)
+        V["slur_enabled"] = self._var("slur_enabled", B, resync)
+        ttk.Checkbutton(t, text="Slur recognition (CPU only, works while you talk)", variable=V["slur_enabled"]).grid(row=0, column=0, columnspan=2, sticky="w")
+        self.slur_status_label = ttk.Label(t, style="Dim.TLabel")
+        self.slur_status_label.grid(row=0, column=2, sticky="e")
+        row = ttk.Frame(t)
+        row.grid(row=1, column=0, columnspan=3, sticky="w", pady=(6, 0))
+        ttk.Label(row, text="Language:").pack(side="left")
+        self.v_slur_lang = tk.StringVar()
+        for val, txt in (("sv", "Swedish"), ("en", "English"), ("both", "Both")):
+            ttk.Radiobutton(row, text=txt, value=val, variable=self.v_slur_lang, command=self._slur_lang_changed).pack(side="left", padx=4)
+        ttk.Label(row, text="   Accuracy:").pack(side="left")
+        V["slur_quality"] = self._var("slur_quality", S, resync)
+        for val, txt in (("light", "Light"), ("accurate", "Accurate")):
+            ttk.Radiobutton(row, text=txt, value=val, variable=V["slur_quality"]).pack(side="left", padx=4)
+        row = ttk.Frame(t)
+        row.grid(row=2, column=0, columnspan=3, sticky="w", pady=(6, 0))
+        V["slur_bleep"] = self._var("slur_bleep", B)
+        ttk.Checkbutton(row, text="Bleep slurs", variable=V["slur_bleep"]).pack(side="left")
+        ttk.Label(row, text="   on:").pack(side="left")
+        V["slur_to_vmic"] = self._var("slur_to_vmic", B)
+        ttk.Checkbutton(row, text="Voice chat", variable=V["slur_to_vmic"]).pack(side="left", padx=4)
+        V["slur_to_speakers"] = self._var("slur_to_speakers", B)
+        ttk.Checkbutton(row, text="Speakers", variable=V["slur_to_speakers"]).pack(side="left")
+        ttk.Label(row, text="   Sound:").pack(side="left")
+        V["slur_sound"] = self._var("slur_sound", S)
+        self.slur_sound_box = ttk.Combobox(row, textvariable=V["slur_sound"], state="readonly", width=16)
+        self.slur_sound_box.pack(side="left", padx=4)
+        row = ttk.Frame(t)
+        row.grid(row=3, column=0, columnspan=3, sticky="w", pady=(6, 0))
+        V["slur_swears"] = self._var("slur_swears", B, resync)
+        ttk.Checkbutton(row, text="Also catch swear words", variable=V["slur_swears"]).pack(side="left")
+        V["slur_triggers_alarm"] = self._var("slur_triggers_alarm", B)
+        ttk.Checkbutton(row, text="A slur sets off the anger alarm", variable=V["slur_triggers_alarm"]).pack(side="left", padx=12)
+        ttk.Button(row, text="Edit word list", command=self._edit_words).pack(side="left")
+
+        # Voice chat tab
+        t = ttk.Frame(nb, padding=12)
+        nb.add(t, text="Voice chat")
+        t.columnconfigure(1, weight=1)
+        V["vmic_enabled"] = self._var("vmic_enabled", B, restart)
+        ttk.Checkbutton(t, text="Send my mic + bleeps to a virtual cable", variable=V["vmic_enabled"]).grid(row=0, column=0, columnspan=3, sticky="w")
+        ttk.Label(t, text="Virtual cable").grid(row=1, column=0, sticky="w", pady=(8, 0))
+        V["vmic_device"] = self._var("vmic_device", S, restart)
+        self.vmic_box = ttk.Combobox(t, textvariable=V["vmic_device"], state="readonly")
+        self.vmic_box.grid(row=1, column=1, sticky="ew", padx=8, pady=(8, 0))
+        ttk.Button(t, text="Get VB-Cable", command=lambda: webbrowser.open(VB_CABLE_URL)).grid(row=1, column=2, pady=(8, 0))
+        wrap_label(t, "Install VB-Cable (free), pick \"CABLE Input\" here, then choose \"CABLE Output\" as your "
+                      "microphone in Discord/Teams/etc. Choose what goes to voice chat on the Sound and Slurs tabs.",
+                   width=600).grid(row=2, column=0, columnspan=3, sticky="w", pady=(8, 0))
+
+        # App tab
+        t = ttk.Frame(nb, padding=12)
+        nb.add(t, text="App")
+        row = ttk.Frame(t)
+        row.pack(fill="x")
+        V["always_on_top"] = self._var("always_on_top", B)
+        ttk.Checkbutton(row, text="Always on top", variable=V["always_on_top"]).pack(side="left")
+        self.v_startup = tk.BooleanVar(value=startup_enabled())
+        ttk.Checkbutton(row, text="Start with Windows (minimized)", variable=self.v_startup, command=self._toggle_startup).pack(side="left", padx=16)
+        row = ttk.Frame(t)
+        row.pack(fill="x", pady=(8, 0))
+        ttk.Button(row, text="Run setup guide", command=lambda: SetupWizard(self)).pack(side="left")
+        ttk.Button(row, text="Open logs folder", command=lambda: open_path(LOG_DIR)).pack(side="left", padx=6)
+        row = ttk.Frame(t)
+        row.pack(fill="x", pady=(8, 0))
+        ttk.Label(row, text=f"Version {VERSION}").pack(side="left")
+        self.check_btn = ttk.Button(row, text="Check for updates", command=lambda: self.check_update(manual=True))
+        self.check_btn.pack(side="left", padx=10)
+        if not UPDATE_REPO:
+            self.check_btn.state(["disabled"])
+        ttk.Button(row, text="Install update from file...", command=self.install_update_file).pack(side="left")
+        self.update_label = ttk.Label(t, style="Dim.TLabel", text="" if UPDATE_REPO else "Online updates aren't set up (UPDATE_REPO in version.py).")
+        self.update_label.pack(anchor="w", pady=(6, 0))
+
+        self._refresh_device_lists()
+        self._refresh_sound_lists()
+        langs = self.settings["slur_languages"]
+        self.v_slur_lang.set("both" if len(langs) > 1 else langs[0])
+        self._push_live_settings()
+
+    def _refresh_device_lists(self) -> None:
+        self.mic_box["values"] = device_names("input", [DEFAULT_DEVICE])
+        self.spk_box["values"] = device_names("output", [DEFAULT_DEVICE, OFF])
+        self.vmic_box["values"] = device_names("output", [])
+
+    def _refresh_sound_lists(self) -> None:
+        names = self.library.names()
+        self.sound_box["values"] = names
+        self.slur_sound_box["values"] = names
+
+    # ---------------------------------------------------------------- audio
+    def start_audio(self) -> None:
+        s = self.settings
+        self._set_alarm(False)
+        if self.analyzer is not None:
+            self.baseline = self.analyzer.baseline
+        mic = find_device(s["device"], "input")
+        spk = False if s["speaker_device"] == OFF else find_device(s["speaker_device"], "output")
+        vmic = False
+        if s["vmic_enabled"]:
+            vmic = find_device(s["vmic_device"], "output") if s["vmic_device"] else None
+            if vmic is None:
+                self.log.warning("Virtual cable %r not found", s["vmic_device"])
+                self.sub_label.configure(text="Voice chat is on but the virtual cable wasn't found. Check the Voice chat tab.")
+                vmic = False
+        try:
+            self.engine.start(mic, spk, vmic)
+        except Exception as first_err:
+            self.log.exception("Couldn't start audio")
+            err: Exception | None = first_err
+            if vmic is not False:
+                messagebox.showwarning("Voice chat", f"Couldn't open the virtual cable, so voice chat bleeps are off for now:\n{first_err}")
+                try:
+                    self.engine.start(mic, spk, False)
+                    err = None
+                except Exception as e2:
+                    err = e2
+            if err is not None:
+                self.listen_btn.configure(text="Start listening")
+                messagebox.showerror("Audio error", f"Couldn't open the microphone:\n{err}")
+                return
+        self.analyzer = AngerAnalyzer(self.engine.sr, self.baseline)
+        self.listen_btn.configure(text="Stop listening")
+        if not self.baseline.calibrated and self._calib_end is None:
+            self.sub_label.configure(text="Tip: click \"Calibrate my voice\" for much better accuracy.")
+
+    def toggle_listening(self) -> None:
+        if self.engine.running:
+            self.engine.stop()
+            self._set_alarm(False)
+            self.listen_btn.configure(text="Start listening")
+            self.log.info("Stopped listening")
+        else:
+            self.start_audio()
+
+    def _on_block(self, t: float, block: np.ndarray) -> None:   # audio worker thread
+        a = self.analyzer
+        if a is None:
+            return
+        hold = (t - 0.05) < self.alarm.gate_until
+        r = a.process(block, t, hold=hold)
+        det = self.detector
+        if det is not None:
+            det.feed(block, self.engine.sr, r.level_db, r.noise_floor_db)
+        with self._lock:
+            self._latest = (r, hold)
+
+    # ---------------------------------------------------------------- slurs
+    def _slur_lang_changed(self) -> None:
+        v = self.v_slur_lang.get()
+        self.settings["slur_languages"] = ["sv", "en"] if v == "both" else [v]
+        self._save_soon()
+        self._sync_slur_detector()
+
+    def _sync_slur_detector(self) -> None:
+        """Start/stop/rebuild the detector to match settings. Heavy work happens in a thread."""
+        s = self.settings
+        if self.detector is not None:
+            self.detector.stop()
+            self.detector = None
+        self._slur_job += 1
+        job = self._slur_job
+        if not s["slur_enabled"]:
+            self.slur_status = "off"
+            return
+        langs, quality, swears = list(s["slur_languages"]), s["slur_quality"], s["slur_swears"]
+
+        def prepare():
+            try:
+                if not sd_mod.speech_deps_installed():
+                    self.slur_status = "installing speech software (one time)..."
+                    self.log.info("Installing speech packages")
+                    ok, out = sd_mod.install_speech_deps(APP_DIR)
+                    if not ok:
+                        self.log.error("pip failed: %s", out)
+                        self.slur_status = "error: couldn't install speech software (see logs)"
+                        return
+                repos = [r for _, r in sd_mod.models_for(langs, quality)]
+                missing = [r for r in repos if not sd_mod.model_present(APP_DIR, r)]
+                if missing:
+                    total = sd_mod.MODEL_MB[quality] * len(missing)
+                    start_mb = sd_mod.folder_size_mb(sd_mod.models_dir(APP_DIR)) if sd_mod.models_dir(APP_DIR).exists() else 0
+                    done = threading.Event()
+
+                    def progress():
+                        while not done.wait(1.0) and job == self._slur_job:
+                            now_mb = sd_mod.folder_size_mb(sd_mod.models_dir(APP_DIR)) - start_mb
+                            self.slur_status = f"downloading speech model {min(99, int(100 * now_mb / total))}% of ~{total} MB..."
+                    threading.Thread(target=progress, daemon=True).start()
+                    self.log.info("Downloading speech models: %s", missing)
+                    try:
+                        sd_mod.download_models(APP_DIR, missing)
+                    finally:
+                        done.set()
+                if job != self._slur_job:
+                    return
+                self.slur_status = "loading speech model..."
+                matcher = sd_mod.build_matcher(APP_DIR, langs, swears)
+                det = sd_mod.SlurDetector(APP_DIR, langs, quality, matcher, self._on_slur, self.log)
+                det.start()
+                while det.status == "loading":
+                    time.sleep(0.1)
+                if job != self._slur_job:
+                    det.stop()
+                    return
+                if det.status != "ready":
+                    self.slur_status = det.status
+                    return
+                self.detector = det
+                self.slur_status = "on"
+            except Exception as e:
+                self.log.exception("Slur detector setup failed")
+                self.slur_status = f"error: {e}"
+
+        threading.Thread(target=prepare, daemon=True, name="slur-setup").start()
+
+    def _on_slur(self, word: str, lang: str) -> None:   # detector thread
+        s = self.settings
+        self.events.slur(sd_mod.mask(word), lang)
+        self._slur_flash = (time.monotonic(), sd_mod.mask(word))
+        if s["slur_bleep"]:
+            vmic = s["slur_to_vmic"] and s["vmic_enabled"]
+            if vmic or s["slur_to_speakers"]:
+                self.alarm.play_once(s["slur_sound"], speakers=s["slur_to_speakers"], vmic=vmic)
+        if s["slur_triggers_alarm"] and self.analyzer is not None:
+            self.analyzer.boost(s["threshold"] + 15)
+
+    def _edit_words(self) -> None:
+        sd_mod.build_matcher(APP_DIR, self.settings["slur_languages"], False)  # creates the file if missing
+        open_path(APP_DIR / "blocked_words.txt")
+        if messagebox.askokcancel("Word list", "Edit and save blocked_words.txt, then click OK to reload it."):
+            self._sync_slur_detector()
+
+    # ---------------------------------------------------------------- actions
+    def preview_sound(self, name: str) -> None:
+        if not self.engine.running:
+            self.start_audio()
+        self.alarm.play_once(name, speakers=True, vmic=False, intensity=0.5)
+
+    def add_sound_file(self) -> None:
+        path = filedialog.askopenfilename(title="Choose a sound", filetypes=[("Audio", "*.mp3 *.wav *.ogg *.flac"), ("All files", "*.*")])
+        if not path:
+            return
+        try:
+            name = self.library.add_file(Path(path))
+        except Exception as e:
+            messagebox.showerror("Sound", f"Couldn't use that file:\n{e}")
+            return
+        self.log.info("Added sound %s", name)
+        self._refresh_sound_lists()
+        self.vars["sound"].set(name)
+
+    def calibrate(self) -> None:
+        if not self.engine.running:
+            self.start_audio()
+            if not self.engine.running:
+                return
+        self._set_alarm(False)
+        self.analyzer.start_calibration()
+        self._calib_end = time.monotonic() + CALIBRATION_SECONDS
+        self.calib_btn.state(["disabled"])
+
+    def _finish_calibration(self) -> None:
+        self._calib_end = None
+        self.calib_btn.state(["!disabled"])
+        if self.analyzer is None:
+            return
+        ok, msg = self.analyzer.finish_calibration()
+        self.log.info("Calibration: %s", msg)
+        if ok:
+            self.baseline = self.analyzer.baseline
+            self.save_settings()
+            self.sub_label.configure(text=msg)
+        else:
+            messagebox.showwarning("Calibration", msg)
+
+    def _toggle_startup(self) -> None:
+        try:
+            set_startup(self.v_startup.get())
+            self.log.info("Start with Windows: %s", self.v_startup.get())
+        except Exception as e:
+            self.log.exception("Couldn't change startup setting")
+            messagebox.showerror("Start with Windows", f"Couldn't change that:\n{e}")
+        self.v_startup.set(startup_enabled())
+
+    def _set_alarm(self, on: bool) -> None:
+        if on and not self.alarming:
+            self.events.start_episode(self.settings["threshold"], self.settings["sound"])
+        elif not on and self.alarming:
+            self.events.end_episode()
+        self.alarming = on
+        self.alarm.active = on
+        if not on:
+            self._calm_since = None
+
+    # ---------------------------------------------------------------- updates
+    def _auto_check_update(self) -> None:
+        if UPDATE_REPO and time.time() - self.settings.get("last_update_check", 0) > 6 * 3600:
+            self.check_update(manual=False)
+
+    def check_update(self, manual: bool) -> None:
+        self.update_label.configure(text="Checking for updates...")
+
+        def work():
+            try:
+                latest = updater.latest_github_version(UPDATE_REPO, UPDATE_BRANCH)
+                err = None
+            except Exception as e:
+                latest, err = None, e
+            self.root.after(0, lambda: self._update_checked(latest, err, manual))
+        threading.Thread(target=work, daemon=True).start()
+
+    def _update_checked(self, latest: str | None, err, manual: bool) -> None:
+        self.settings["last_update_check"] = time.time()
+        self._save_soon()
+        if err is not None or latest is None:
+            self.log.warning("Update check failed: %s", err)
+            self.update_label.configure(text=f"Couldn't check for updates: {err}")
+            return
+        if updater.parse_version(latest) > updater.parse_version(VERSION):
+            self._update_info = (latest, "github")
+            self.update_label.configure(text=f"Version {latest} is available.")
+            self.banner_label.configure(text=f"Update available: version {latest} (you have {VERSION})")
+            self.banner.pack(fill="x", before=self.status_label)
+            self.log.info("Update available: %s", latest)
+        else:
+            self.update_label.configure(text=f"You're up to date ({VERSION}).")
+            if manual:
+                messagebox.showinfo("Updates", f"You have the latest version ({VERSION}).")
+
+    def install_available_update(self) -> None:
+        if not self._update_info:
+            return
+        self.banner_btn.state(["disabled"])
+        self.banner_label.configure(text="Downloading update...")
+
+        def work():
+            try:
+                path = updater.download_github_zip(UPDATE_REPO, UPDATE_BRANCH)
+                self.root.after(0, lambda: self._install_zip(path, confirm=False))
+            except Exception as e:
+                self.log.exception("Update download failed")
+                self.root.after(0, lambda: (messagebox.showerror("Update", f"Download failed:\n{e}"), self.banner_btn.state(["!disabled"])))
+        threading.Thread(target=work, daemon=True).start()
+
+    def install_update_file(self) -> None:
+        path = filedialog.askopenfilename(title="Choose an update .zip", filetypes=[("Update package", "*.zip")])
+        if path:
+            self._install_zip(Path(path), confirm=True)
+
+    def _install_zip(self, path: Path, confirm: bool) -> None:
+        try:
+            newv = updater.inspect_zip(path)
+        except Exception as e:
+            messagebox.showerror("Update", f"That isn't an Anger Management update:\n{e}")
+            return
+        if confirm:
+            older = updater.parse_version(newv) < updater.parse_version(VERSION)
+            msg = f"Install version {newv}? (You have {VERSION}.)"
+            if older:
+                msg = f"Version {newv} is OLDER than what you have ({VERSION}). Install it anyway?"
+            if not messagebox.askyesno("Update", msg):
+                return
+        try:
+            old, new, changed = updater.install_zip(path, APP_DIR, self.log)
+        except Exception as e:
+            self.log.exception("Update failed")
+            messagebox.showerror("Update", f"Update failed (nothing was changed that can't be restored from backups/):\n{e}")
+            return
+        messagebox.showinfo("Update", f"Updated {old} -> {new} ({len(changed)} files). The app will now restart.")
+        self.save_settings()
+        updater.relaunch(APP_DIR)
+        self._quit(save=False)
+
+    # ---------------------------------------------------------------- loop
+    def _tick(self) -> None:
+        now = time.monotonic()
+        visible = self.root.state() != "iconic"
+        s = self.settings
+        self.thr_label.configure(text=f"{s['threshold']:.0f}")
+        self.calm_label.configure(text=f"{s['calm_seconds']:.1f}s")
+        self.vol_label.configure(text=f"{s['volume']:.0f}%")
+        self.slur_status_label.configure(text=f"Status: {self.slur_status}")
+
+        with self._lock:
+            latest = self._latest
+        if not self.engine.running or latest is None or self.analyzer is None:
+            self.status_label.configure(text="Not listening", fg=DIM)
+            if visible:
+                self._draw(0, s["threshold"])
+            self.root.after(150, self._tick)
+            return
+        r, hold = latest
+
+        # Mic unplugged / stalled: retry every few seconds.
+        if now - self.engine.last_block_time > 3 and now > self._restart_at:
+            self._restart_at = now + 5
+            self.log.warning("No audio from microphone for 3s - restarting audio")
+            self.status_label.configure(text="Mic lost - retrying...", fg=YELLOW)
+            self._refresh_device_lists()
+            try:
+                self.start_audio()
+            except Exception:
+                pass
+            self.root.after(250, self._tick)
+            return
+
+        score = r.score
+        self.history.append((now, score))
+        while self.history and now - self.history[0][0] > HISTORY_SECONDS:
+            self.history.popleft()
+
+        if self._calib_end is not None:
+            left = self._calib_end - now
+            self.status_label.configure(text=f"Calibrating... {max(0, math.ceil(left))}", fg=YELLOW)
+            self.sub_label.configure(text="Read something aloud in your normal, relaxed voice.")
+            if left <= 0:
+                self._finish_calibration()
+        else:
+            self._update_alarm(score, s["threshold"], now)
+
+        if self._slur_flash and now - self._slur_flash[0] < 2.5:
+            self.sub_label.configure(text=f"Slur detected: {self._slur_flash[1]}", fg=RED)
+        elif self._slur_flash:
+            self._slur_flash = None
+            self.sub_label.configure(text="", fg=DIM)
+
+        if visible:
+            self._draw(score, s["threshold"])
+            z = r.z or {}
+            pitch = f"{r.pitch_hz:4.0f}Hz" if r.pitch_hz else "  -   "
+            self.details.configure(text=(f"level {r.level_db:6.1f}dB  pitch {pitch}  loud {z.get('loud', 0):+.1f}  "
+                                         f"pitch {z.get('pitch', 0):+.1f}  harsh {z.get('harsh', 0):+.1f}  "
+                                         f"swing {z.get('var', 0):+.1f}" + ("  [ignoring: alarm playing]" if hold else "")))
+            st = self.events.today
+            slurs = f"  -  {st['slurs']} slur{'s' if st['slurs'] != 1 else ''}" if s["slur_enabled"] or st["slurs"] else ""
+            self.stats_label.configure(text=f"Today: {st['episodes']} anger episode{'s' if st['episodes'] != 1 else ''} "
+                                            f"({fmt_duration(st['anger_seconds'])} of alarm){slurs}")
+        self.root.after(66 if visible else 250, self._tick)
+
+    def _update_alarm(self, score: float, thr: float, now: float) -> None:
+        if not self.alarming:
+            if score >= thr:
+                self._set_alarm(True)
+        else:
+            self.events.update_episode(score)
+            if score < thr - HYSTERESIS:
+                if self._calm_since is None:
+                    self._calm_since = now
+                elif now - self._calm_since >= self.settings["calm_seconds"]:
+                    self._set_alarm(False)
+            else:
+                self._calm_since = None
+        self.alarm.intensity = max(0.0, (score - thr) / max(1.0, 100 - thr))
+        flashing = self._slur_flash is not None
+
+        if self.alarming:
+            if self._calm_since is not None:
+                left = self.settings["calm_seconds"] - (now - self._calm_since)
+                self.status_label.configure(text="Calming down...", fg=YELLOW)
+                if not flashing:
+                    self.sub_label.configure(text=f"Stay calm for {max(0, left):.1f}s more", fg=DIM)
+            else:
+                self.status_label.configure(text="CALM DOWN", fg=RED)
+                if not flashing:
+                    self.sub_label.configure(text="Take a breath. Lower your voice.", fg=DIM)
+        else:
+            if score < thr * 0.5:
+                label, color = "Calm", GREEN
+            elif score < thr * 0.8:
+                label, color = "Getting heated", YELLOW
+            else:
+                label, color = "Careful...", lerp_color(YELLOW, RED, 0.5)
+            self.status_label.configure(text=label, fg=color)
+            if not flashing and self.sub_label.cget("text").startswith(("Take a breath", "Stay calm", "Read something")):
+                self.sub_label.configure(text="")
+
+    # ---------------------------------------------------------------- drawing (cheap: items are moved, not recreated)
+    def _layout_meter(self) -> None:
+        c = self.meter
+        c.delete("all")
+        w, h = c.winfo_width(), c.winfo_height()
+        if w < 10:
+            return
+        top, bot = 8, h - 8
+        steps = 60
+        for i in range(steps):
+            c.create_rectangle(w * i / steps, top, w * (i + 1) / steps + 1, bot, fill=score_color(100 * i / steps), outline="")
+        self._m_cover = c.create_rectangle(0, top, w, bot, fill=PANEL, outline="")
+        self._m_thr = c.create_line(0, 0, 0, h, fill=FG, width=2)
+        self._m_text = c.create_text(0, h / 2, text="", fill=FG, font=("Segoe UI", 12, "bold"))
+        self._m_size = (w, h)
+
+    def _draw(self, score: float, thr: float) -> None:
+        c = self.meter
+        if getattr(self, "_m_size", None) != (c.winfo_width(), c.winfo_height()):
+            self._layout_meter()
+        if getattr(self, "_m_size", None):
+            w, h = self._m_size
+            fx = w * score / 100
+            c.coords(self._m_cover, fx, 8, w, h - 8)
+            c.coords(self._m_thr, w * thr / 100, 0, w * thr / 100, h)
+            inside = fx > 40
+            c.coords(self._m_text, (fx - 6) if inside else (fx + 6), h / 2)
+            c.itemconfigure(self._m_text, text=f"{score:.0f}", anchor="e" if inside else "w", fill=BG if inside else FG)
+
+        g = self.graph
+        w, h = g.winfo_width(), g.winfo_height()
+        if w < 10:
+            return
+        y = lambda v: h - 6 - (h - 12) * v / 100
+        if self._graph_thr is None:
+            self._graph_thr = g.create_line(0, 0, 0, 0, fill=RED, dash=(4, 4))
+            self._graph_label = g.create_text(6, 0, text="threshold", anchor="w", fill=RED, font=("Segoe UI", 8))
+            g.create_text(w - 6, 8, text=f"last {HISTORY_SECONDS}s", anchor="ne", fill=DIM, font=("Segoe UI", 8), tags="corner")
+            self._graph_line = g.create_line(0, 0, 0, 0, fill=GREEN, width=2)
+        g.coords(self._graph_thr, 0, y(thr), w, y(thr))
+        g.coords(self._graph_label, 6, y(thr) - 8)
+        g.coords("corner", w - 6, 8)
+        now = time.monotonic()
+        pts = []
+        for t, v in self.history:
+            pts += [w - (now - t) / HISTORY_SECONDS * w, y(v)]
+        if len(pts) >= 4:
+            g.coords(self._graph_line, *pts)
+            g.itemconfigure(self._graph_line, fill=score_color(self.history[-1][1]))
+
+    def _quit(self, save: bool = True) -> None:
+        if self.alarming:
+            self.events.end_episode()
+        if save:
+            self.save_settings()
+        if self.detector:
+            self.detector.stop()
+        self.alarm.stop()
+        self.engine.stop()
+        self.log.info("Exiting")
+        self.root.destroy()
+
+
+def main() -> None:
+    try:
+        from ctypes import windll
+        windll.shcore.SetProcessDpiAwareness(1)
+    except Exception:
+        pass
+    root = tk.Tk()
+    App(root, minimized="--minimized" in sys.argv)
+    root.mainloop()
+
+
+if __name__ == "__main__":
+    main()
