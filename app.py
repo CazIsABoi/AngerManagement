@@ -110,6 +110,8 @@ DEFAULTS = {
     "soundboard_to_speakers": True,
     "replay_enabled": False,
     "replay_style": "slowmo",
+    "replay_censor": True,
+    "replay_censor_sound": "Tone (fits the word)",
     "apology": False,
     "chaos_enabled": False,
     "chaos_freq": "some",
@@ -139,6 +141,7 @@ CHAOS_MEAN = {"rare": 1200, "some": 480, "often": 180}
 REPLAY_SECONDS = 4.0          # length of the instant replay (before slow motion)
 REPLAY_BUFFER = 15.0          # seconds of mic audio kept in memory for it (never saved)
 REPLAY_COOLDOWN = 60
+REPLAY_TONE = "Tone (fits the word)"   # replay censor choice: a 1 kHz tone exactly over the word
 REPLAY_WORD_BEFORE, REPLAY_WORD_AFTER = 1.8, 0.9   # seconds around a bad word in its replay
 APOLOGY_COOLDOWN = 20
 EFFECT_SECONDS = [(3.0, "3 s"), (5.0, "5 s"), (8.0, "8 s"), (10.0, "10 s"), (15.0, "15 s")]
@@ -213,7 +216,9 @@ class AlarmController(threading.Thread):
         self.to_speakers = True
         self.to_vmic = False
         self.gate = True
-        self.gate_until = 0.0
+        self.gate_until = 0.0          # anger meter ignores the mic until then (any of our sounds on speakers)
+        self.word_gate_until = 0.0     # word detector ignores the mic until then (our sounds with talking in them)
+        self.echo_windows: deque = deque(maxlen=64)   # (from, to) monotonic: our sound effects in the mic
         self._shots: queue.Queue = queue.Queue()
         self._stop = threading.Event()
         self._skip = threading.Event()      # cut the current one-shot short (soundboard)
@@ -237,7 +242,11 @@ class AlarmController(threading.Thread):
         echo = self.engine.echo
         return echo.lag if echo.measured else max(echo.lag, sp.latency + 0.15)
 
-    def _play(self, clip: np.ndarray, speakers: bool, vmic: bool) -> float:
+    def echo_at(self, t0: float, t1: float) -> bool:
+        """Was one of our sound effects coming back into the mic during t0..t1 (monotonic)?"""
+        return any(a < t1 and b > t0 for a, b in list(self.echo_windows))
+
+    def _play(self, clip: np.ndarray, speakers: bool, vmic: bool, speech: bool = True) -> float:
         sp, vm = self.engine.sinks()
         dur = len(clip) / REF_SR
         if speakers and sp is not None:
@@ -245,7 +254,12 @@ class AlarmController(threading.Thread):
             sp.play(clip, self.volume)
             self.engine.echo.played(now, clip)
             if self.gate:
-                self.gate_until = max(self.gate_until, now + dur + self.echo_lag(sp) + GATE_TAIL)
+                end = now + dur + self.echo_lag(sp) + GATE_TAIL
+                self.gate_until = max(self.gate_until, end)
+                if speech:
+                    self.word_gate_until = max(self.word_gate_until, end)
+                else:   # the word detector keeps listening (so words said over a bleep still count)
+                    self.echo_windows.append((now, end))
         if vmic and vm is not None:
             vm.play(clip, self.volume)
         return dur
@@ -265,7 +279,7 @@ class AlarmController(threading.Thread):
                 else:
                     clip, _ = self.library.render(name, i, escalate=False, variant=variant)
                 self._skip.clear()
-                deadline = time.monotonic() + self._play(clip, sp, vm)
+                deadline = time.monotonic() + self._play(clip, sp, vm, self.library.is_speech(name))
                 while time.monotonic() < deadline and not self._stop.is_set() and not self._skip.is_set():
                     self._stop.wait(0.02)
                 continue
@@ -274,7 +288,8 @@ class AlarmController(threading.Thread):
             if self.active and not self.muted:
                 was_active = True
                 clip, gap = self.library.render(self.sound, self.intensity, self.escalate)
-                deadline = time.monotonic() + self._play(clip, self.to_speakers, self.to_vmic) + gap
+                deadline = time.monotonic() + self._play(clip, self.to_speakers, self.to_vmic,
+                                                         self.library.is_speech(self.sound)) + gap
                 while time.monotonic() < deadline and not self._stop.is_set():
                     if not self.active or self.muted:
                         self._stop_clips()
@@ -934,6 +949,9 @@ class App:
         self._replay_buf: deque = deque()   # (mic block, score) for the instant replay - memory only
         self._replay_len = 0
         self._replay_on = False
+        self._idx_ref = (0, 0.0, 44100.0)   # (mic sample index, monotonic time, rate) of the latest block
+        self._last_clean_word = -1e9        # last bad word heard while none of our sounds played
+        self._last_echo_word = ("", -1e9)   # last bad word heard over one of our sound effects
         self._last_replay = -1e9
         self._last_apology = -1e9
         self._chaos_next = 0.0
@@ -1372,8 +1390,16 @@ class App:
         row = ttk.Frame(t)
         row.pack(fill="x", pady=(6, 0))
         V["replay_enabled"] = self._var("replay_enabled", B)
-        ttk.Checkbutton(row, text="Instant replay of bad words (bleeped) and rage:", variable=V["replay_enabled"]).pack(side="left")
+        ttk.Checkbutton(row, text="Instant replay of bad words and rage:", variable=V["replay_enabled"]).pack(side="left")
         self._choice(row, "replay_style", REPLAY_STYLES, width=13).pack(side="left", padx=6)
+        row = ttk.Frame(t)
+        row.pack(fill="x", pady=(2, 0))
+        V["replay_censor"] = self._var("replay_censor", B)
+        ttk.Checkbutton(row, text="Censor the word in replays with:", variable=V["replay_censor"]).pack(side="left", padx=(22, 0))
+        V["replay_censor_sound"] = self._var("replay_censor_sound", S)
+        self.replay_sound_box = ttk.Combobox(row, textvariable=V["replay_censor_sound"], state="readonly", width=18)
+        self.replay_sound_box.pack(side="left", padx=4)
+        ttk.Label(row, text="(off: friends hear the word)", foreground=DIM).pack(side="left", padx=4)
         row = ttk.Frame(t)
         row.pack(fill="x", pady=(6, 0))
         V["apology"] = self._var("apology", B)
@@ -1461,6 +1487,8 @@ class App:
         names = self.library.names()
         self.sound_box["values"] = names
         self.slur_sound_box["values"] = names
+        if hasattr(self, "replay_sound_box"):
+            self.replay_sound_box["values"] = [REPLAY_TONE] + names
         for box in getattr(self, "sb_boxes", []):
             box["values"] = [""] + names
         for i, v in enumerate(getattr(self, "sb_vars", [])):
@@ -1521,6 +1549,8 @@ class App:
             return
         self.engine.echo.mic(t, block, self.engine.sr)
         hold = (t - 0.05) < self.alarm.gate_until
+        word_hold = (t - 0.05) < self.alarm.word_gate_until
+        self._idx_ref = (idx, t, float(self.engine.sr))
         a.min_level_db = self._gate_db
         r = a.process(block, t, hold=hold)
         if self._typing is not None and not hold:
@@ -1536,7 +1566,7 @@ class App:
         det = self.detector
         if det is not None:
             det.min_level_db = self._gate_db
-            det.feed(block, self.engine.sr, r.level_db, r.noise_floor_db, gated=hold, idx=idx)
+            det.feed(block, self.engine.sr, r.level_db, r.noise_floor_db, gated=word_hold, idx=idx)
         with self._lock:
             self._latest = (r, hold)
 
@@ -1609,8 +1639,30 @@ class App:
 
         threading.Thread(target=prepare, daemon=True, name="slur-setup").start()
 
+    def _echo_word(self, word: str, span: tuple[int, int] | None) -> bool:
+        """True = probably the detector "hearing" one of our own bleeps (ignore it, or it can loop).
+        A word said over a bleep only counts right after a real one (stacked swears) and not the
+        same word twice in a row."""
+        now = time.monotonic()
+        idx, t, sr = self._idx_ref
+        if span:
+            t0, t1 = t + (span[0] - idx) / sr, t + (span[1] - idx) / sr
+        else:
+            t0, t1 = now - 3.0, now
+        if not self.alarm.echo_at(t0, t1):
+            self._last_clean_word = now
+            return False
+        last_word, last_t = self._last_echo_word
+        if now - self._last_clean_word > 10 or (word == last_word and now - last_t < 8):
+            return True
+        self._last_echo_word = (word, now)
+        return False
+
     def _on_slur(self, word: str, lang: str, span: tuple[int, int] | None = None) -> None:   # detector thread
         s = self.settings
+        if self._echo_word(word, span):
+            self.log.info("Ignored %s: probably the app hearing its own sound", sd_mod.mask(word))
+            return
         kind = sd_mod.word_category(word)
         self.events.slur(sd_mod.mask(word), lang, word)
         self._slur_flash = (time.monotonic(), sd_mod.mask(word))
@@ -1817,11 +1869,11 @@ class App:
         if peak < 1e-3:
             return None, "the audio was silent"
         audio *= 0.8 / peak
-        if span is not None:
+        if span is not None and self.settings["replay_censor"]:
             pad = int(0.08 * sr)
             c0, c1 = max(0, span[0] - pad - base), min(len(audio), span[1] + pad - base)
-            if c1 > c0:   # never replay the word itself
-                audio[c0:c1] = 0.5 * np.sin(2 * np.pi * 1000.0 * np.arange(c1 - c0) / sr)
+            if c1 > c0:
+                audio = self._censor_replay(audio, c0, c1, sr)
         style = self.settings["replay_style"]
         if style == "random":
             style = random.choice(["slowmo", "chipmunk", "normal"])
@@ -1832,6 +1884,33 @@ class App:
             clip[:fade] *= np.linspace(0, 1, fade)
             clip[-fade:] *= np.linspace(1, 0, fade)
         return clip.astype(np.float32), ""
+
+    def _censor_replay(self, audio: np.ndarray, c0: int, c1: int, sr: int) -> np.ndarray:
+        """Cover samples c0..c1 (the word) with the chosen censor sound. A longer sound plays on over the
+        voice after the word (turned down under it) and may make the clip longer."""
+        name = self.settings["replay_censor_sound"]
+        snd = None
+        if name and name != REPLAY_TONE:
+            try:
+                snd, _ = self.library.render(name, 0.5, escalate=False)
+                snd = resample(np.asarray(snd, np.float64), REF_SR, sr)[:int(4 * sr)]
+                pk = float(np.abs(snd).max()) if len(snd) else 0.0
+                snd = snd * (0.8 / pk) if pk > 1e-4 else None
+            except Exception:
+                self.log.exception("Couldn't load the replay censor sound %r", name)
+                snd = None
+        if snd is None:
+            audio[c0:c1] = 0.5 * np.sin(2 * np.pi * 1000.0 * np.arange(c1 - c0) / sr)
+            return audio
+        if len(snd) < c1 - c0:   # a short sound repeats until the word is covered
+            snd = np.tile(snd, int(np.ceil((c1 - c0) / len(snd))))[:c1 - c0]
+        end = c0 + len(snd)
+        if end > len(audio):
+            audio = np.concatenate([audio, np.zeros(end - len(audio))])
+        audio[c0:c1] = 0.0
+        audio[c1:end] *= 0.3
+        audio[c0:end] += snd
+        return np.clip(audio, -1.0, 1.0)
 
     def _play_replay(self, span: tuple[int, int] | None, what: str) -> None:
         """Announce and play an instant replay (to voice chat too when it's set up), or log why not."""

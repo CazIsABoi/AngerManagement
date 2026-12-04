@@ -406,6 +406,15 @@ class SoundLibrary:
         self._last_pick: dict[str, str] = {}
         self.persona = "std"       # voice character for spoken clips (or "random")
 
+    def is_speech(self, name) -> bool:
+        """Could this sound contain talking? (Whisper would transcribe it.) Built-in effects can't;
+        voice lines, ready clips (instant replays) and your own sound files might."""
+        if not isinstance(name, str):
+            return True
+        if name.startswith("@") or name in VOICES:
+            return True
+        return not (name in BUILTINS or name == RANDOM_FUNNY)
+
     def file_names(self) -> list[str]:
         return sorted(p.name for p in self.folder.iterdir()
                       if p.suffix.lower() in AUDIO_EXTS and not p.name.startswith("_"))

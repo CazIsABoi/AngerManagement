@@ -454,15 +454,19 @@ class SlurDetector:
     def _is_new(self, word: str, span: tuple[int, int] | None) -> bool:
         """Skip a word already reported from an overlapping pass (partial -> final, phrase overlap)."""
         now = time.monotonic()
-        tol = int(0.3 * self._src_sr)
         for w, a, b, t in self._reported:
             if w != word:
                 continue
             if span is None or a < 0:
                 if now - t < 2.0:
                     return False
-            elif span[0] <= b + tol and span[1] >= a - tol:
-                return False
+            else:
+                # The same word from another pass overlaps itself; the same word said again right after
+                # ("fan fan fan") sits next to it and must count again.
+                overlap = min(span[1], b) - max(span[0], a)
+                shorter = max(1, min(span[1] - span[0], b - a))
+                if overlap >= 0.4 * shorter:
+                    return False
         self._reported.append((word, span[0] if span else -1, span[1] if span else -1, now))
         return True
 

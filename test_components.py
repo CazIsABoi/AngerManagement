@@ -313,6 +313,9 @@ def test_spans_and_partials():
     check(len(finals) == 1 and finals[0][2] == 1000 and finals[0][3] == items[0][3], "final pass for the phrase, same id")
     check(det._is_new("neger", (5000, 9000)) and not det._is_new("neger", (6000, 9500)), "same word in overlapping passes counted once")
     check(det._is_new("neger", (60000, 64000)), "same word later counts again")
+    check(det._is_new("fan", (100000, 113000)) and det._is_new("fan", (113300, 126000))
+          and det._is_new("fan", (126200, 139000)), "same word said 3 times in a row counts 3 times")
+    check(not det._is_new("fan", (113300, 118000)), "cut-off copy of a word from a partial pass is not new")
 
 
 def test_voice_fx():
