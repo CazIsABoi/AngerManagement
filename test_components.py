@@ -217,6 +217,57 @@ def test_events(tmp: Path):
     rows = ev2.rows()
     check([r["type"] for r in rows] == ["anger", "slur"] and rows[0]["peak"] == "90", "CSV rows")
     check(ev2.daily_summary()[0]["episodes"] == 1, "daily summary")
+    ev2.slur("n****r", "sv", "neger")
+    check(ev2.rows()[-1]["word"] == "neger" and ev2.rows()[-1]["detail"] == "n****r (sv)", "real word stored for unblur")
+    # A pre-1.3.2 file without the "word" column gets it added, old rows kept.
+    old = tmp / "old"
+    old.mkdir()
+    (old / "events.csv").write_text("date,time,type,duration_s,peak,avg,threshold,detail\n"
+                                    "2026-01-01,10:00:00,slur,,,,,a***b (sv)\n", encoding="utf-8")
+    ev3 = EventLog(old, log)
+    ev3.slur("c***d", "en", "cword")
+    rows = ev3.rows()
+    check(len(rows) == 2 and rows[0]["detail"] == "a***b (sv)" and not rows[0]["word"] and rows[1]["word"] == "cword",
+          "old events file upgraded")
+
+
+def test_slur_gate():
+    """Our own bleep on the speakers must not reach Whisper (it invents words in beeps -> endless bleeping)."""
+    import slur_detector as sd
+    det = sd.SlurDetector(ROOT, ["sv"], "light", WordMatcher([]), lambda w, l: None, log)
+    det.status = "ready"   # don't load a model; only the phrase splitter is tested
+    sr = 44100
+    tone = (0.5 * np.sin(2 * np.pi * 1000 * np.arange(2048) / sr)).astype(np.float32)
+    quiet = np.zeros(2048, np.float32)
+    for _ in range(30):
+        det.feed(tone, sr, -6, -70, gated=True)
+    for _ in range(15):
+        det.feed(quiet, sr, -90, -70)
+    check(det._q.qsize() == 0, "gated bleep isn't sent for transcription")
+    for _ in range(30):
+        det.feed(tone, sr, -6, -70)
+    for _ in range(15):
+        det.feed(quiet, sr, -90, -70)
+    check(det._q.qsize() == 1, "ungated speech-level audio is")
+
+
+def test_language_pick():
+    """With both languages, each phrase goes to one model chosen by language detection."""
+    import slur_detector as sd
+
+    class FakeEn:
+        def __init__(self, probs):
+            self.probs = probs
+
+        def detect_language(self, audio):
+            return "x", 1.0, self.probs
+
+    det = sd.SlurDetector(ROOT, ["sv", "en"], "light", WordMatcher([]), lambda w, l: None, log)
+    sv_model = object()
+    det._models = [("sv", sv_model), ("en", FakeEn([("no", 0.3), ("sv", 0.3), ("en", 0.4)]))]
+    check(det._pick_model(None)[0] == "sv", "Swedish (+ Norwegian look-alike) beats English")
+    det._models[1] = ("en", FakeEn([("en", 0.9), ("sv", 0.05)]))
+    check(det._pick_model(None)[0] == "en", "English speech uses the English model")
 
 
 def test_alarm():
@@ -371,7 +422,8 @@ def main():
                          ("updater", lambda: test_updater(tmp)), ("event log", lambda: test_events(tmp)),
                          ("alarm", test_alarm), ("funny sounds + voices", lambda: test_fun_sounds(tmp)),
                          ("chipmunk", test_pitch_shifter), ("word pools", lambda: test_word_pools(tmp)),
-                         ("jar + achievements", test_fun), ("settings import", test_settings_import_check)]:
+                         ("jar + achievements", test_fun), ("settings import", test_settings_import_check), ("slur gate", test_slur_gate),
+                         ("language pick", test_language_pick)]:
             fn()
             print(f"ok   {name}")
     finally:

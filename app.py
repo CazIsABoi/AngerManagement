@@ -579,15 +579,117 @@ class HistoryWindow(tk.Toplevel):
             ev.heading(c, text=t)
             ev.column(c, width=w, anchor="center" if c != "detail" else "w")
         ev.column("#0", width=140)
-        ev.pack(fill="both", expand=True, pady=6)
-        for r in reversed(app.events.rows()[-300:]):
-            dur = fmt_duration(float(r["duration_s"])) if r.get("duration_s") else ""
-            ev.insert("", "end", text=f"{r['date']} {r['time']}", values=(r["type"], dur, r.get("peak", ""), r.get("detail", "")))
         bar = ttk.Frame(f)
-        bar.pack(fill="x", pady=(8, 0))
+        bar.pack(side="bottom", fill="x", pady=(8, 0))   # packed before the list so it's never squeezed out
+        ev.pack(fill="both", expand=True, pady=6)
+        self.ev, self.rows = ev, list(reversed(app.events.rows()[-300:]))
+        self.v_show = tk.BooleanVar(value=False)
+        self._fill()
+        ttk.Checkbutton(bar, text="Show words", variable=self.v_show, command=self._fill).pack(side="left", padx=(0, 10))
         ttk.Button(bar, text="Open logs folder", command=lambda: open_path(LOG_DIR)).pack(side="left")
         ttk.Button(bar, text="Achievements", command=lambda: AchievementsWindow(app)).pack(side="left", padx=6)
         ttk.Button(bar, text="Close", command=self.destroy).pack(side="right")
+
+    def _fill(self) -> None:
+        self.ev.delete(*self.ev.get_children())
+        show = self.v_show.get()
+        for r in self.rows:
+            dur = fmt_duration(float(r["duration_s"])) if r.get("duration_s") else ""
+            detail = r.get("detail") or ""
+            if show and r.get("type") == "slur" and r.get("word"):
+                lang = detail.rsplit("(", 1)[-1] if "(" in detail else ""
+                detail = f"{r['word']} ({lang}" if lang else r["word"]
+            self.ev.insert("", "end", text=f"{r['date']} {r['time']}", values=(r["type"], dur, r.get("peak", ""), detail))
+
+
+class TranscriptWindow(tk.Toplevel):
+    """Live list of every sentence the speech recognition heard. Kept in memory only, never saved."""
+
+    def __init__(self, app: "App"):
+        super().__init__(app.root)
+        self.app = app
+        self.title("Anger Management - Live transcript")
+        self.configure(bg=BG)
+        self.geometry("640x460")
+        f = ttk.Frame(self, padding=12)
+        f.pack(fill="both", expand=True)
+        ttk.Label(f, text="Live transcript", style="Head.TLabel").pack(anchor="w")
+        self.info = ttk.Label(f, style="Dim.TLabel")
+        self.info.pack(anchor="w")
+        # Bottom rows are packed first so the text box can't push them out of a small window.
+        ttk.Label(f, style="Dim.TLabel", wraplength=600,
+                  text="Shows what the speech recognition heard, so you can see why something was "
+                       "(or wasn't) caught. Not saved anywhere.").pack(side="bottom", anchor="w", pady=(6, 0))
+        bar = ttk.Frame(f)
+        bar.pack(side="bottom", fill="x")
+        self.v_mask = tk.BooleanVar(value=False)
+        ttk.Checkbutton(bar, text="Hide caught words", variable=self.v_mask, command=self._redraw).pack(side="left")
+        ttk.Button(bar, text="Clear", command=self._clear).pack(side="left", padx=10)
+        ttk.Button(bar, text="Close", command=self.destroy).pack(side="right")
+        tf = ttk.Frame(f)
+        tf.pack(fill="both", expand=True, pady=6)
+        self.text = tk.Text(tf, bg=PANEL, fg=FG, insertbackground=FG, relief="flat", wrap="word",
+                            font=("Segoe UI", 10), padx=8, pady=6, state="disabled")
+        sb = ttk.Scrollbar(tf, orient="vertical", command=self.text.yview)
+        self.text.configure(yscrollcommand=sb.set)
+        self.text.pack(side="left", fill="both", expand=True)
+        sb.pack(side="right", fill="y")
+        self.text.tag_configure("meta", foreground=DIM, font=("Consolas", 9))
+        self.text.tag_configure("hit", foreground=RED, font=("Segoe UI", 10, "bold"))
+        self.shown = 0
+        self._redraw()
+        self._poll()
+
+    def _line(self, entry) -> None:
+        when, lang, text, hits, secs = entry
+        t = self.text
+        t.insert("end", f"{when}  {lang.upper()}  ", "meta")
+        words = {h.lower() for h in hits}
+        mask = self.v_mask.get()
+        for tok in re.split(r"(\w[\w'-]*)", text):
+            low = tok.lower()
+            parts = [low, low.replace("-", "")] + low.split("-")
+            if tok and any(p in words for p in parts):
+                t.insert("end", sd_mod.mask(tok) if mask else tok, "hit")
+            else:
+                t.insert("end", tok)
+        t.insert("end", "\n")
+
+    def _redraw(self) -> None:
+        t = self.text
+        t.configure(state="normal")
+        t.delete("1.0", "end")
+        for e in list(self.app.transcript):
+            self._line(e)
+        t.configure(state="disabled")
+        self.shown = self.app.transcript_count
+        t.see("end")
+
+    def _clear(self) -> None:
+        self.app.transcript.clear()
+        self._redraw()
+
+    def _poll(self) -> None:
+        if not self.winfo_exists():
+            return
+        app = self.app
+        new = app.transcript_count - self.shown
+        if new > 0:
+            t = self.text
+            at_end = t.yview()[1] > 0.98
+            t.configure(state="normal")
+            for e in list(app.transcript)[-min(new, len(app.transcript)):]:
+                self._line(e)
+            t.configure(state="disabled")
+            self.shown = app.transcript_count
+            if at_end:
+                t.see("end")
+        st = app.slur_status
+        det = app.detector
+        speed = f", about {det.avg_proc:.1f} s per sentence" if det is not None and det.processed else ""
+        self.info.configure(text=f"Slur recognition: {st}{speed}" if app.settings["slur_enabled"]
+                            else "Slur recognition is off (Slurs tab). Turn it on to see what's being said.")
+        self.after(300, self._poll)
 
 
 class AchievementsWindow(tk.Toplevel):
@@ -645,6 +747,8 @@ class App:
         self._shake_base: tuple[int, int] | None = None
         self._flash_on = False
         self._toast_job = None
+        self.transcript: deque = deque(maxlen=300)   # (time, lang, text, hits, seconds) - memory only
+        self.transcript_count = 0
 
         self.analyzer: AngerAnalyzer | None = None
         self.detector: sd_mod.SlurDetector | None = None
@@ -912,6 +1016,7 @@ class App:
         V["slur_triggers_alarm"] = self._var("slur_triggers_alarm", B)
         ttk.Checkbutton(row, text="A slur sets off the anger alarm", variable=V["slur_triggers_alarm"]).pack(side="left", padx=12)
         ttk.Button(row, text="Word list...", command=self._edit_words).pack(side="left")
+        ttk.Button(row, text="Live transcript...", command=self._open_transcript).pack(side="left", padx=6)
 
         # Voice chat tab
         t = ttk.Frame(nb, padding=12)
@@ -1069,7 +1174,7 @@ class App:
         r = a.process(block, t, hold=hold)
         det = self.detector
         if det is not None:
-            det.feed(block, self.engine.sr, r.level_db, r.noise_floor_db)
+            det.feed(block, self.engine.sr, r.level_db, r.noise_floor_db, gated=hold)
         with self._lock:
             self._latest = (r, hold)
 
@@ -1124,7 +1229,7 @@ class App:
                     return
                 self.slur_status = "loading speech model..."
                 matcher = sd_mod.build_matcher(APP_DIR, langs, swears, s.get("word_pools"))
-                det = sd_mod.SlurDetector(APP_DIR, langs, quality, matcher, self._on_slur, self.log)
+                det = sd_mod.SlurDetector(APP_DIR, langs, quality, matcher, self._on_slur, self.log, on_text=self._on_text)
                 det.start()
                 while det.status == "loading":
                     time.sleep(0.1)
@@ -1144,7 +1249,7 @@ class App:
 
     def _on_slur(self, word: str, lang: str) -> None:   # detector thread
         s = self.settings
-        self.events.slur(sd_mod.mask(word), lang)
+        self.events.slur(sd_mod.mask(word), lang, word)
         self._slur_flash = (time.monotonic(), sd_mod.mask(word))
         if s["slur_bleep"]:
             vmic = bool(s["slur_to_vmic"] and s["vmic_enabled"] and self.engine.vmic is not None)
@@ -1154,6 +1259,17 @@ class App:
         if s["slur_triggers_alarm"] and self.analyzer is not None:
             self.analyzer.boost(s["threshold"] + 15)
         self._ui_q.put(("word", self.alarming))
+
+    def _on_text(self, text: str, lang: str, hits: list[str], secs: float) -> None:   # detector thread
+        self.transcript.append((time.strftime("%H:%M:%S"), lang, text, hits, secs))
+        self.transcript_count += 1
+
+    def _open_transcript(self) -> None:
+        win = getattr(self, "_transcript_win", None)
+        if win is not None and win.winfo_exists():
+            win.lift()
+            return
+        self._transcript_win = TranscriptWindow(self)
 
     def _edit_words(self) -> None:
         win = getattr(self, "_word_win", None)

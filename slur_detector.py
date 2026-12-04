@@ -245,11 +245,13 @@ def build_matcher(app_dir: Path, languages: list[str], include_swears: bool, ove
 class SlurDetector:
     """Feed it mic blocks; it calls on_hit(word, lang) from its own thread."""
 
-    def __init__(self, app_dir: Path, languages: list[str], quality: str, matcher: WordMatcher, on_hit, log):
+    def __init__(self, app_dir: Path, languages: list[str], quality: str, matcher: WordMatcher, on_hit, log,
+                 on_text=None):
         self.app_dir = app_dir
         self.languages = languages
         self.quality = quality
         self.matcher = matcher
+        self.on_text = on_text      # callable(text, lang, hits, seconds) for the live transcript
         self.on_hit = on_hit
         self.log = log
         self.status = "loading"
@@ -281,14 +283,18 @@ class SlurDetector:
         self._q.put(None)
 
     # ---- segmenter (called from the audio worker thread)
-    def feed(self, block: np.ndarray, sr: float, level_db: float, noise_floor: float) -> None:
+    def feed(self, block: np.ndarray, sr: float, level_db: float, noise_floor: float, gated: bool = False) -> None:
+        """gated=True: our own bleep/alarm is playing on the speakers. That audio is replaced by
+        silence, or Whisper would "hear" words in the beep and set off another bleep (feedback loop)."""
         if self.status != "ready":
             return
         if self._resampler is None or self._src_sr != sr:
             self._resampler, self._src_sr = Resampler(sr, SPEECH_SR), sr
         x = self._resampler.process(block)
+        if gated:
+            x = np.zeros_like(x)
         dur = len(x) / SPEECH_SR
-        speaking = level_db > noise_floor + 10 and level_db > -60
+        speaking = not gated and level_db > noise_floor + 10 and level_db > -60
 
         if not self._buf:
             self._pre.append(x)
@@ -332,6 +338,24 @@ class SlurDetector:
             self._voiced = 0.0
 
     # ---- transcription thread
+    def _pick_model(self, audio: np.ndarray):
+        """With both languages on, ask the multilingual (English) model which language the phrase is in
+        and transcribe it only with that language's model. Running the English model on Swedish
+        speech makes it guess English words ("jävla" -> "fucking")."""
+        if len(self._models) == 1:
+            return self._models[0]
+        models = dict(self._models)
+        try:
+            _, _, probs = models["en"].detect_language(audio)
+            p = dict(probs)
+            p_sv = p.get("sv", 0) + p.get("no", 0) + p.get("nn", 0) + p.get("da", 0)
+            p_en = p.get("en", 0)
+            lang = "sv" if p_sv >= p_en else "en"
+        except Exception:
+            self.log.exception("Language detection failed")
+            lang = self.languages[0]
+        return lang, models[lang]
+
     def _run(self) -> None:
         try:
             from faster_whisper import WhisperModel
@@ -355,16 +379,23 @@ class SlurDetector:
             audio, continues = item
             t0 = time.perf_counter()
             found: list[tuple[str, str]] = []
-            for lang, model in self._models:
-                try:
-                    segs, _ = model.transcribe(audio, language=lang, beam_size=1, condition_on_previous_text=False,
-                                               without_timestamps=True, vad_filter=False)
-                    text = " ".join(s.text for s in segs if s.no_speech_prob < 0.6)
-                except Exception:
-                    self.log.exception("Transcription failed")
-                    continue
-                found += [(w, lang) for w in self.matcher.find(text)]
+            lang, model = self._pick_model(audio)
+            text = ""
+            try:
+                segs, _ = model.transcribe(audio, language=lang, beam_size=1, condition_on_previous_text=False,
+                                           without_timestamps=True, vad_filter=False)
+                # Skip segments Whisper itself thinks are noise or made up (it invents words in hums and beeps).
+                text = " ".join(s.text.strip() for s in segs if s.no_speech_prob < 0.6 and s.avg_logprob > -1.2)
+                text = re.sub(r"<\|[^|>]*\|>", "", text).strip()   # e.g. "<|nospeech|>" from kb-whisper
+            except Exception:
+                self.log.exception("Transcription failed")
+            found = [(w, lang) for w in self.matcher.find(text)]
             dt = time.perf_counter() - t0
+            if self.on_text is not None and text.strip():
+                try:
+                    self.on_text(text.strip(), lang, [w for w, _ in found], dt)
+                except Exception:
+                    self.log.exception("on_text failed")
             self.processed += 1
             self.avg_proc = dt if self.processed == 1 else 0.9 * self.avg_proc + 0.1 * dt
 

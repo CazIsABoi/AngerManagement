@@ -10,7 +10,7 @@ from datetime import date, datetime, timedelta
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 
-EVENT_FIELDS = ["date", "time", "type", "duration_s", "peak", "avg", "threshold", "detail"]
+EVENT_FIELDS = ["date", "time", "type", "duration_s", "peak", "avg", "threshold", "detail", "word"]
 
 
 def setup_logging(log_dir: Path) -> logging.Logger:
@@ -44,6 +44,8 @@ class EventLog:
         if not self.path.exists():
             with self.path.open("w", newline="", encoding="utf-8") as f:
                 csv.writer(f).writerow(EVENT_FIELDS)
+        else:
+            self._upgrade_header()
         self._today = date.today()
         self.today = self._compute_today()
 
@@ -73,8 +75,23 @@ class EventLog:
         return dur, ep["peak"]
 
     # ---- slurs
-    def slur(self, masked_word: str, lang: str) -> None:
-        self._write(datetime.now(), "slur", "", "", "", "", f"{masked_word} ({lang})")
+    def _upgrade_header(self) -> None:
+        """Files from before 1.3.2 have no "word" column: add it (old rows keep it empty)."""
+        try:
+            with self.path.open(newline="", encoding="utf-8") as f:
+                rows = list(csv.reader(f))
+            if rows and rows[0] != EVENT_FIELDS:
+                rows[0] = EVENT_FIELDS
+                tmp = self.path.with_name(self.path.name + ".new")
+                with tmp.open("w", newline="", encoding="utf-8") as f:
+                    csv.writer(f).writerows(rows)
+                tmp.replace(self.path)
+        except OSError:
+            self.log.exception("Couldn't upgrade events log")
+
+    def slur(self, masked_word: str, lang: str, word: str = "") -> None:
+        """The masked word goes in `detail`; the real word in `word` (History can unblur it)."""
+        self._write(datetime.now(), "slur", "", "", "", "", f"{masked_word} ({lang})", word)
         self.log.info("Slur detected: %s (%s)", masked_word, lang)
         self._roll()
         self.today["slurs"] += 1

@@ -48,14 +48,15 @@ You can run the guide again any time: **App tab → Run setup guide**.
 - **Engine:** Whisper speech recognition, via faster-whisper.
   - Swedish uses KBLab's `kb-whisper` from the National Library of Sweden.
   - English uses OpenAI's Whisper.
-  - "Both" runs one of each.
+  - "Both" first checks which language each sentence is in, then transcribes it with that language's model only. (Running the English model on Swedish speech made it hear English swear words that weren't said.)
 - **Processor only:** it never uses the graphics card. It only works while you're talking: speech is split into phrases at pauses, and each phrase is transcribed once.
   - *Light* costs about 0.5 s of CPU per phrase, per language.
   - *Accurate* costs about 3× that.
 - **Nothing is installed or downloaded unless you turn it on.** The first time, it installs ~150 MB of speech software and downloads the model:
   - Light: about 145 MB per language.
   - Accurate: about 465 MB per language.
-- **Privacy:** transcripts are checked against the word list and thrown away. They are never logged. The log only records a masked word, such as `n****r`.
+- **Privacy:** sentences are checked against the word list and thrown away. They're never saved. The **Live transcript** window (Slurs tab) shows them while it's open, from memory only. The log records the caught word, and History shows it masked (`n****r`) unless you tick **Show words**.
+- **No feedback loop:** while a bleep or the alarm plays on your speakers, the speech recognition ignores the mic. Otherwise it could "hear" a word in the beep and bleep again forever. This uses the *Ignore the mic while the alarm plays* option on the Detection tab. If you turn that off, use headphones.
 - **Timing:** the bleep comes right *after* the word. It can't cut the word out before others hear it, because that would require delaying your voice by several seconds.
 - **Word list:** Slurs tab → **Word list...** opens a searchable list of every word.
   - **Pools:** turn a whole group on or off (Swedish slurs, English slurs, Swedish swears, English swears, your own words). Pools work for any language you recognize, so English slurs can be caught in Swedish speech too.
@@ -90,7 +91,7 @@ App tab → **Export settings...** saves a small zip with your settings, word li
 ## Logs
 
 The logs are in the `logs` folder (App tab → Open logs folder):
-- `events.csv`: every anger episode (time, duration, peak and average score) and every slur (masked word, language). The **History** button shows daily totals for the last 14 days.
+- `events.csv`: every anger episode (time, duration, peak and average score) and every slur (masked word, real word, language). The **History** button shows daily totals for the last 14 days. Tick **Show words** there to unblur the words.
 - `app.log`: start-up, devices, errors and updates, for troubleshooting.
 
 ## Updating someone else's computer
