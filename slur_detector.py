@@ -29,6 +29,10 @@ import numpy as np
 
 from audio_io import Resampler
 
+# The speech engine's helper threads normally spin (burn CPU) for a while after each job, waiting for
+# the next one. Measured: half the CPU time, no speed difference. Must be set before it loads.
+os.environ.setdefault("KMP_BLOCKTIME", "0")
+
 os.environ.setdefault("HF_HUB_DISABLE_TELEMETRY", "1")
 os.environ.setdefault("HF_HUB_DISABLE_SYMLINKS_WARNING", "1")
 import logging as _logging
@@ -306,9 +310,12 @@ class SlurDetector:
     END_SILENCE = 0.35      # pause that ends a phrase
     MAX_PHRASE = 5.0        # longer phrases are cut (with 0.5 s overlap)
     PARTIAL_MIN = 0.8       # start partial passes once this much speech is buffered
+    # CPU use: threads (peak cores at once) and how often to re-check a phrase while you're still talking
+    # (each pass costs the same, however short the phrase; "low" only checks once you pause).
+    CPU_MODES = {"low": (2, None), "balanced": (4, 1.5), "fast": (8, 0.6)}
 
     def __init__(self, app_dir: Path, languages: list[str], quality: str, matcher: WordMatcher, on_hit, log,
-                 on_text=None):
+                 on_text=None, cpu: str = "balanced"):
         self.app_dir = app_dir
         self.languages = languages
         self.quality = quality
@@ -319,7 +326,9 @@ class SlurDetector:
         self.status = "loading"
         self.processed = 0
         self.avg_proc = 0.0
-        self.threads = max(2, min(8, (os.cpu_count() or 4) // 2))
+        self.cpu = cpu if cpu in self.CPU_MODES else "balanced"
+        max_threads, self.partial_hop = self.CPU_MODES[self.cpu]
+        self.threads = max(2, min(max_threads, (os.cpu_count() or 4) // 2))
         self._models: list[tuple[str, object]] = []
         self._q: queue.Queue = queue.Queue()
         self._stop = threading.Event()
@@ -416,7 +425,9 @@ class SlurDetector:
             self._since_partial = 0.0
             return
         # Partial pass on the phrase so far, only when the recognizer is idle (never queues up).
-        hop = max(0.6, 1.3 * self.avg_proc)
+        if self.partial_hop is None:
+            return
+        hop = max(self.partial_hop, 1.3 * self.avg_proc)
         if (self._voiced >= self.PARTIAL_MIN and self._since_partial >= hop and not self._busy and self._q.empty()):
             self._since_partial = 0.0
             self._q.put(("partial", np.concatenate(self._buf), self._buf_idx, self._phrase_id))
@@ -485,8 +496,8 @@ class SlurDetector:
                     LANGID_REPO, device="cpu", compute_type="int8", cpu_threads=self.threads,
                     download_root=str(models_dir(self.app_dir)), local_files_only=True)
             self.status = "ready"
-            self.log.info("Slur detector ready: %s, %s, %d CPU threads",
-                          "+".join(self.languages), self.quality, self.threads)
+            self.log.info("Slur detector ready: %s, %s, %s CPU use, %d threads",
+                          "+".join(self.languages), self.quality, self.cpu, self.threads)
         except Exception as e:
             self.status = f"error: {e}"
             self.log.exception("Slur detector failed to load")

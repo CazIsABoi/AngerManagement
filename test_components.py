@@ -294,11 +294,16 @@ def test_spans_and_partials():
     sr = 44100
     voice = (0.3 * np.sin(2 * np.pi * 180 * np.arange(2048) / sr)).astype(np.float32)
     idx = 1000
-    for _ in range(25):                      # ~1.2 s of speech, no pause yet
+    for _ in range(36):                      # ~1.7 s of speech, no pause yet (balanced: a partial every 1.5 s)
         det.feed(voice, sr, -12, -70, idx=idx)
         idx += 2048
     items = list(det._q.queue)
     check(items and items[0][0] == "partial" and items[0][2] == 1000, "partial pass while still talking, with start index")
+    low = sd.SlurDetector(ROOT, ["sv"], "light", WordMatcher([]), lambda *a: None, log, cpu="low")
+    low.status = "ready"
+    for k in range(60):
+        low.feed(voice, sr, -12, -70, idx=k * 2048)
+    check(low._q.empty() and low.threads == 2, "low CPU use: no partial passes, 2 threads")
     det._q.queue.clear()
     det._busy = True                         # recogniser busy: no new partials pile up
     for _ in range(10):

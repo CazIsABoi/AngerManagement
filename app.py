@@ -111,6 +111,8 @@ DEFAULTS = {
     "replay_enabled": False,
     "replay_style": "slowmo",
     "replay_censor": True,
+    "replay_intro": "voice",
+    "cpu_use": "balanced",
     "replay_censor_sound": "Tone (fits the word)",
     "apology": False,
     "chaos_enabled": False,
@@ -135,6 +137,8 @@ CALM_REACTIONS = [("off", "Nothing"), ("praise", "Praise"), ("slowclap", "Slow c
                   ("praise_clap", "Praise + slow clap")]
 CENSOR_DELAYS = [(0.0, "Off"), (1.0, "1 s"), (1.5, "1.5 s"), (2.0, "2 s"), (3.0, "3 s")]
 TIMEOUTS = [(3.0, "3 s"), (5.0, "5 s"), (6.0, "6 s"), (8.0, "8 s"), (10.0, "10 s"), (15.0, "15 s")]
+REPLAY_INTROS = [("voice", "Voice line"), ("ding", "Ding"), ("none", "Nothing")]
+CPU_USES = [("low", "Low (games)"), ("balanced", "Balanced"), ("fast", "Fast bleeps")]
 REPLAY_STYLES = [("slowmo", "Slow motion"), ("chipmunk", "Chipmunk"), ("normal", "Normal speed"), ("random", "Random")]
 CHAOS_FREQS = [("rare", "Rarely (~20 min)"), ("some", "Sometimes (~8 min)"), ("often", "Often (~3 min)")]
 CHAOS_MEAN = {"rare": 1200, "some": 480, "often": 180}
@@ -150,6 +154,7 @@ ENUMS = {"anger_effect": [v for v, _ in EFFECTS], "slur_effect": [v for v, _ in 
          "calm_reaction": [v for v, _ in CALM_REACTIONS], "voice_lang": ["sv", "en"],
          "voice_persona": [p for p, _ in PERSONAS] + [RANDOM_PERSONA], "soundboard_mod": list(hotkeys.MODIFIERS),
          "slur_quality": ["light", "accurate"], "replay_style": [v for v, _ in REPLAY_STYLES],
+         "replay_intro": [v for v, _ in REPLAY_INTROS], "cpu_use": [v for v, _ in CPU_USES],
          "chaos_freq": [v for v, _ in CHAOS_FREQS]}
 SITUATION_COOLDOWN = 300      # seconds before the same situational line can come again
 
@@ -1261,6 +1266,8 @@ class App:
         V["slur_quality"] = self._var("slur_quality", S, resync)
         for val, txt in (("light", "Light"), ("accurate", "Accurate")):
             ttk.Radiobutton(row, text=txt, value=val, variable=V["slur_quality"]).pack(side="left", padx=4)
+        ttk.Label(row, text="  CPU use:").pack(side="left")
+        self._choice(row, "cpu_use", CPU_USES, width=10, on_change=resync).pack(side="left", padx=2)
         row = ttk.Frame(t)
         row.grid(row=2, column=0, columnspan=3, sticky="w", pady=(6, 0))
         V["slur_bleep"] = self._var("slur_bleep", B)
@@ -1392,6 +1399,8 @@ class App:
         V["replay_enabled"] = self._var("replay_enabled", B)
         ttk.Checkbutton(row, text="Instant replay of bad words and rage:", variable=V["replay_enabled"]).pack(side="left")
         self._choice(row, "replay_style", REPLAY_STYLES, width=13).pack(side="left", padx=6)
+        ttk.Label(row, text="Intro:").pack(side="left", padx=(6, 0))
+        self._choice(row, "replay_intro", REPLAY_INTROS, width=10).pack(side="left", padx=4)
         row = ttk.Frame(t)
         row.pack(fill="x", pady=(2, 0))
         V["replay_censor"] = self._var("replay_censor", B)
@@ -1589,6 +1598,7 @@ class App:
             self.slur_status = "off"
             return
         langs, quality, swears = list(s["slur_languages"]), s["slur_quality"], s["slur_swears"]
+        cpu = s["cpu_use"]
 
         def prepare():
             try:
@@ -1621,7 +1631,8 @@ class App:
                     return
                 self.slur_status = "loading speech model..."
                 matcher = sd_mod.build_matcher(APP_DIR, langs, swears, s.get("word_pools"))
-                det = sd_mod.SlurDetector(APP_DIR, langs, quality, matcher, self._on_slur, self.log, on_text=self._on_text)
+                det = sd_mod.SlurDetector(APP_DIR, langs, quality, matcher, self._on_slur, self.log, on_text=self._on_text,
+                                          cpu=cpu)
                 det.start()
                 while det.status == "loading":
                     time.sleep(0.1)
@@ -1932,7 +1943,11 @@ class App:
             return
         self._last_replay = now
         vm = self.engine.vmic is not None
-        self.alarm.play_once(f"@replay:{self.settings['voice_lang']}", speakers=True, vmic=vm)
+        intro = self.settings["replay_intro"]
+        if intro == "voice":
+            self.alarm.play_once(f"@replay:{self.settings['voice_lang']}", speakers=True, vmic=vm)
+        elif intro == "ding":
+            self.alarm.play_once("Chime", speakers=True, vmic=vm)
         self.alarm.play_once(clip, speakers=True, vmic=vm)
         self.log.info("Instant replay of the %s (%.1f s)", what, len(clip) / REF_SR)
         self._ch("replay")
