@@ -147,11 +147,41 @@ def test_updater(tmp: Path):
         z.writestr("repo-main/../evil.py", "bad")
         z.writestr("repo-main/settings.json", "{}")
         z.writestr("repo-main/.venv/x.py", "bad")
-    check(updater.inspect_zip(gz) == "9.9.9", "GitHub zip version")
+    check(updater.inspect_zip(gz) == ("9.9.9", 1), "GitHub zip version")
     updater.install_zip(gz, inst)
     check(not (tmp / "evil.py").exists() and (inst / "settings.json").read_text() == '{"threshold": 42}'
           and not (inst / ".venv").exists(), "unsafe paths and user files skipped")
     check(updater.parse_version("1.10.0") > updater.parse_version("1.9.3"), "version compare")
+
+    # Running as the exe: dev files are skipped, .bat endings fixed, newer-runtime updates refused.
+    exe_dir = tmp / "exe_install"
+    exe_dir.mkdir()
+    (exe_dir / "version.py").write_text('VERSION = "1.0.0"\n')
+    sys.anger_runtime = 1
+    try:
+        updater.install_zip(zpath, exe_dir)
+        check((exe_dir / "app.py").exists() and not (exe_dir / "run.bat").exists() and not (exe_dir / "tools").exists()
+              and not any(exe_dir.glob("test_*.py")), "exe install skips dev-only files")
+        nz = tmp / "needs_new_exe.zip"
+        with zipfile.ZipFile(nz, "w") as z:
+            z.writestr("anger_detector.py", "x = 1\n")
+            z.writestr("version.py", 'VERSION = "5.0.0"\nMIN_RUNTIME = 2\n')
+        check(updater.inspect_zip(nz) == ("5.0.0", 2), "min runtime read from zip")
+        try:
+            updater.install_zip(nz, exe_dir)
+            check(False, "update needing a newer exe is refused")
+        except updater.RuntimeTooOld:
+            check(updater.current_version(exe_dir) != "5.0.0", "update needing a newer exe is refused")
+    finally:
+        del sys.anger_runtime
+    src_dir = tmp / "src_install"
+    src_dir.mkdir()
+    lf = tmp / "lf.zip"
+    with zipfile.ZipFile(lf, "w") as z:
+        z.writestr("anger_detector.py", "x = 1\n")
+        z.writestr("run.bat", "@echo off\ngoto x\n:x\necho hi\n")
+    updater.install_zip(lf, src_dir)
+    check((src_dir / "run.bat").read_bytes() == b"@echo off\r\ngoto x\r\n:x\r\necho hi\r\n", ".bat files get CRLF line endings")
 
     bad = tmp / "bad.zip"
     with zipfile.ZipFile(bad, "w") as z:

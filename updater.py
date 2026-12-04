@@ -25,6 +25,22 @@ NEVER_OVERWRITE = {"settings.json", "blocked_words.txt"}
 AUDIO_EXTS = {".mp3", ".wav", ".ogg", ".flac"}
 KEEP_BACKUPS = 5
 USER_AGENT = "AngerManagement-updater"
+# Files only useful when running from source; not installed next to the exe.
+DEV_ONLY = {"run.bat", "update.bat", "make_update.bat", "release.bat", "build_exe.bat", "launcher.py",
+            "requirements.txt", "requirements-speech.txt"}
+
+
+class RuntimeTooOld(Exception):
+    pass
+
+
+def runtime_version() -> int | None:
+    """The AngerManagement.exe runtime number, or None when running from source."""
+    return getattr(sys, "anger_runtime", None)
+
+
+def is_exe() -> bool:
+    return runtime_version() is not None
 
 
 def parse_version(v: str) -> tuple[int, ...]:
@@ -34,6 +50,18 @@ def parse_version(v: str) -> tuple[int, ...]:
 def version_from_text(text: str) -> str | None:
     m = re.search(r'^VERSION\s*=\s*["\']([^"\']+)["\']', text, re.M)
     return m.group(1) if m else None
+
+
+def min_runtime_from_text(text: str) -> int:
+    m = re.search(r"^MIN_RUNTIME\s*=\s*(\d+)", text, re.M)
+    return int(m.group(1)) if m else 1
+
+
+def check_runtime(min_runtime: int) -> None:
+    rt = runtime_version()
+    if rt is not None and min_runtime > rt:
+        raise RuntimeTooOld("This update needs a newer AngerManagement.exe. Download the full package "
+                            "(AngerManagement-...-windows.zip) and unzip it over this folder.")
 
 
 def current_version(app_dir: Path) -> str:
@@ -68,14 +96,15 @@ def _allowed(rel: str) -> str | None:
     return None
 
 
-def inspect_zip(path: Path) -> str:
-    """Return the version inside an update zip (raises ValueError if it isn't one)."""
+def inspect_zip(path: Path) -> tuple[str, int]:
+    """Return (version, min_runtime) of an update zip (raises ValueError if it isn't one)."""
     with zipfile.ZipFile(path) as z:
         root = _zip_root(z.namelist())
         try:
-            return version_from_text(z.read(root + "version.py").decode("utf-8")) or "0"
+            text = z.read(root + "version.py").decode("utf-8")
         except KeyError:
-            return "0"
+            return "0", 1
+        return version_from_text(text) or "0", min_runtime_from_text(text)
 
 
 def _backup(app_dir: Path, version: str) -> Path:
@@ -95,12 +124,15 @@ def _backup(app_dir: Path, version: str) -> Path:
 def install_zip(zip_path: Path, app_dir: Path, log=None) -> tuple[str, str, list[str]]:
     """Install an update zip over app_dir. Returns (old_version, new_version, changed files)."""
     old = current_version(app_dir)
+    exe = is_exe()
     with zipfile.ZipFile(zip_path) as z:
         names = z.namelist()
         root = _zip_root(names)
         new = old
         try:
-            new = version_from_text(z.read(root + "version.py").decode("utf-8")) or old
+            text = z.read(root + "version.py").decode("utf-8")
+            new = version_from_text(text) or old
+            check_runtime(min_runtime_from_text(text))
         except KeyError:
             pass
         backup = _backup(app_dir, old)
@@ -112,10 +144,14 @@ def install_zip(zip_path: Path, app_dir: Path, log=None) -> tuple[str, str, list
             kind = _allowed(rel)
             if kind is None:
                 continue
+            if exe and (rel in DEV_ONLY or rel.startswith("tools/") or rel.startswith("test_")):
+                continue
             dest = app_dir / rel
             if kind == "sound" and dest.exists():
                 continue
             data = z.read(name)
+            if rel.endswith(".bat"):  # batch files break with LF line endings (e.g. from GitHub)
+                data = data.replace(b"\r\n", b"\n").replace(b"\n", b"\r\n")
             if dest.exists() and dest.read_bytes() == data:
                 continue
             dest.parent.mkdir(parents=True, exist_ok=True)
@@ -135,9 +171,10 @@ def _get(url: str, timeout: float) -> bytes:
         return r.read()
 
 
-def latest_github_version(repo: str, branch: str = "main", timeout: float = 8) -> str | None:
+def latest_github_version(repo: str, branch: str = "main", timeout: float = 8) -> tuple[str | None, int]:
+    """(latest version, its MIN_RUNTIME) from the repo's version.py."""
     text = _get(f"https://raw.githubusercontent.com/{repo}/{branch}/version.py", timeout).decode("utf-8")
-    return version_from_text(text)
+    return version_from_text(text), min_runtime_from_text(text)
 
 
 def download_github_zip(repo: str, branch: str = "main", timeout: float = 60) -> Path:
@@ -149,7 +186,10 @@ def download_github_zip(repo: str, branch: str = "main", timeout: float = 60) ->
 
 
 def relaunch(app_dir: Path) -> None:
-    """Start the app again through run.bat (which also installs any new packages)."""
+    """Start the app again: the exe directly, or run.bat (which installs any new packages)."""
+    if is_exe():
+        subprocess.Popen([sys.executable], cwd=str(app_dir))
+        return
     flags = getattr(subprocess, "CREATE_NEW_CONSOLE", 0)
     subprocess.Popen(["cmd", "/c", str(app_dir / "run.bat")], cwd=str(app_dir), creationflags=flags)
 
@@ -161,7 +201,7 @@ def main() -> int:
         return 1
     zip_path = Path(sys.argv[1])
     try:
-        newv = inspect_zip(zip_path)
+        newv, _ = inspect_zip(zip_path)
     except (ValueError, zipfile.BadZipFile) as e:
         print(f"Not a valid update: {e}")
         return 1

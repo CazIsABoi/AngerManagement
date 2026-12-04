@@ -10,13 +10,18 @@ Everything runs on your own computer. Audio is never recorded, saved or uploaded
 
 ## Install / run
 
-Double-click **`run.bat`**. On the first run it:
-1. finds Python 3.12 (or installs it with `winget` if it's missing),
-2. creates a private `.venv` folder,
-3. installs `numpy`, `sounddevice` and `soundfile`,
-4. opens the **setup guide**.
+**On another computer (no Python needed):**
+1. Unzip `AngerManagement-v<version>-windows.zip` anywhere, for example in Documents.
+2. Open the `AngerManagement` folder and run **`AngerManagement.exe`**. Keep the exe together with the files around it.
+3. If Windows shows "Windows protected your PC", click **More info → Run anyway**. This appears because the exe isn't code-signed.
 
-The setup guide asks:
+The exe contains Python and every library, including the slur-recognition software. The speech *model* is only downloaded if slur recognition is turned on.
+
+**From source (this folder):** double-click `run.bat`. It sets up a `.venv` with Python 3.12 and starts the app.
+
+**Diagnosing problems:** run `AngerManagement.exe --selftest` (or `run.bat --selftest`). It checks audio devices, MP3 support, sounds and speech, and writes `logs\selftest.txt`. A startup crash is written to `logs\crash.log`.
+
+On first start, the setup guide asks:
 - which microphone to use,
 - **whether you want slur recognition**, which language (Swedish / English / both) and how accurate it should be,
 - which alarm sound to use, and whether people in voice chat should hear the bleeps,
@@ -71,29 +76,30 @@ The logs are in the `logs` folder (App tab → Open logs folder):
 
 ## Updating someone else's computer
 
-User data is never touched by an update. That covers `settings.json`, `blocked_words.txt`, `logs/`, `models/` and their own sounds. The previous version is backed up to `backups/` first. New Python packages install automatically on the next start.
+The exe only holds Python and the libraries. The app's own code is the `.py` files next to it. So a normal update just replaces those small files, about 50 KB. You only need a new exe when an update needs a new library.
+
+User data is never touched by an update. That covers `settings.json`, `blocked_words.txt`, `logs/`, `models/` and their own sounds. The previous version is backed up to `backups/` first.
+
+### First install: the full package
+1. Run **`build_exe.bat`**. It creates `dist\AngerManagement-v<version>-windows.zip`, about 62 MB.
+2. Send it, or attach it to a **GitHub Release** (repo page → Releases → *Draft a new release* → drag the zip in) so it has a download link.
 
 ### Option 1: send an update file
-1. On your computer: run **`make_update.bat`**. It creates `dist\AngerManagement-v<version>.zip`.
+1. On your computer: run **`make_update.bat`**. It creates the small `dist\AngerManagement-v<version>.zip`.
 2. Send that zip by Discord, email or USB.
-3. On their computer: **App tab → Install update from file...** (or drag the zip onto `update.bat`). The app restarts by itself.
+3. On their computer: **App tab → Install update from file...** The app restarts by itself.
 
-The same zip also works as a **fresh install**: unzip it anywhere and run `run.bat`.
+### When a new exe is needed
+If a future change needs a new library:
+1. Bump `RUNTIME` in `launcher.py`, and set `MIN_RUNTIME` in `version.py` to the same number.
+2. Run `build_exe.bat` and share the full package again.
+
+Older exes refuse such updates and point to the download page instead of breaking.
 
 ### Option 2: online updates from GitHub
-One-time setup:
-1. Create a **public** repo on github.com, for example `yourname/anger-management`.
-2. In `version.py`, set `UPDATE_REPO = "yourname/anger-management"`.
-3. In this folder:
-   ```powershell
-   git init -b main
-   ```
-   ```powershell
-   git remote add origin https://github.com/yourname/anger-management.git
-   ```
-4. Run `release.bat` once, then copy the app to the other computer (an update zip works).
+This is set up for `CazIsABoi/AngerManagement` (`UPDATE_REPO` in `version.py`). The repo must stay public.
 
-To release afterwards, run **`release.bat`** (or `release.bat 1.3.0`). It bumps the version, builds the zip and pushes to GitHub. The other computer checks on start-up (at most every 6 hours) and shows an **Install update** banner. It can also check now from **App tab → Check for updates**.
+To release, run **`release.bat`** (or `release.bat 1.3.0`). It bumps the version, builds the zip and pushes to GitHub. The other computer checks on start-up (at most every 6 hours) and shows an **Install update** banner. It can also check now from **App tab → Check for updates**.
 
 ## How anger is detected
 
@@ -121,6 +127,9 @@ These combine into a 0–100 score that rises fast and falls slowly. Beeping sta
 | `slur_detector.py` | Optional speech recognition and word matching |
 | `logbook.py` | App log and events CSV |
 | `updater.py` | Installing update zips and GitHub updates |
-| `version.py` | Version number and update repo |
+| `version.py` | Version number, update repo, minimum exe runtime |
+| `launcher.py` | Entry point frozen into `AngerManagement.exe` (loads the `.py` files beside it) |
+| `tools/build_exe.py`, `build_exe.bat` | Builds the exe package (PyInstaller) |
+| `tools/make_icon.py` | Generates `icon.ico` |
 | `tools/make_update.py`, `tools/release.py` | Building and publishing updates |
 | `test_analyzer.py`, `test_components.py` | Tests: `.venv\Scripts\python test_components.py` |

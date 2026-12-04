@@ -106,9 +106,11 @@ def set_startup(enabled: bool) -> None:
     if not enabled:
         link.unlink(missing_ok=True)
         return
-    pythonw = APP_DIR / ".venv" / "Scripts" / "pythonw.exe"
-    env = dict(os.environ, AM_LINK=str(link), AM_TARGET=str(pythonw),
-               AM_ARGS=f'"{APP_DIR / "app.py"}" --minimized', AM_DIR=str(APP_DIR))
+    if updater.is_exe():
+        target, args = sys.executable, "--minimized"
+    else:
+        target, args = str(APP_DIR / ".venv" / "Scripts" / "pythonw.exe"), f'"{APP_DIR / "app.py"}" --minimized'
+    env = dict(os.environ, AM_LINK=str(link), AM_TARGET=target, AM_ARGS=args, AM_DIR=str(APP_DIR))
     ps = ("$s=(New-Object -ComObject WScript.Shell).CreateShortcut($env:AM_LINK);"
           "$s.TargetPath=$env:AM_TARGET;$s.Arguments=$env:AM_ARGS;$s.WorkingDirectory=$env:AM_DIR;$s.Save()")
     subprocess.run(["powershell", "-NoProfile", "-Command", ps], env=env, check=True,
@@ -535,6 +537,11 @@ class App:
             except Exception:
                 pass
         style_setup(root)
+        try:
+            ico = APP_DIR / "icon.ico"
+            root.iconbitmap(default=str(ico) if ico.exists() else (sys.executable if updater.is_exe() else ""))
+        except Exception:
+            pass
         self._build_ui()
         root.protocol("WM_DELETE_WINDOW", self._quit)
         root.bind("<Configure>", lambda e: self._layout_meter() if e.widget is self.meter else None, add="+")
@@ -796,7 +803,8 @@ class App:
         ttk.Button(row, text="Open logs folder", command=lambda: open_path(LOG_DIR)).pack(side="left", padx=6)
         row = ttk.Frame(t)
         row.pack(fill="x", pady=(8, 0))
-        ttk.Label(row, text=f"Version {VERSION}").pack(side="left")
+        rt = updater.runtime_version()
+        ttk.Label(row, text=f"Version {VERSION}" + (f" (exe runtime {rt})" if rt else "")).pack(side="left")
         self.check_btn = ttk.Button(row, text="Check for updates", command=lambda: self.check_update(manual=True))
         self.check_btn.pack(side="left", padx=10)
         if not UPDATE_REPO:
@@ -1036,14 +1044,14 @@ class App:
 
         def work():
             try:
-                latest = updater.latest_github_version(UPDATE_REPO, UPDATE_BRANCH)
+                latest, min_rt = updater.latest_github_version(UPDATE_REPO, UPDATE_BRANCH)
                 err = None
             except Exception as e:
-                latest, err = None, e
-            self.root.after(0, lambda: self._update_checked(latest, err, manual))
+                latest, min_rt, err = None, 1, e
+            self.root.after(0, lambda: self._update_checked(latest, min_rt, err, manual))
         threading.Thread(target=work, daemon=True).start()
 
-    def _update_checked(self, latest: str | None, err, manual: bool) -> None:
+    def _update_checked(self, latest: str | None, min_rt: int, err, manual: bool) -> None:
         self.settings["last_update_check"] = time.time()
         self._save_soon()
         if err is not None or latest is None:
@@ -1051,9 +1059,19 @@ class App:
             self.update_label.configure(text=f"Couldn't check for updates: {err}")
             return
         if updater.parse_version(latest) > updater.parse_version(VERSION):
-            self._update_info = (latest, "github")
+            try:
+                updater.check_runtime(min_rt)
+                needs_exe = False
+            except updater.RuntimeTooOld:
+                needs_exe = True
+            self._update_info = (latest, "exe" if needs_exe else "github")
             self.update_label.configure(text=f"Version {latest} is available.")
-            self.banner_label.configure(text=f"Update available: version {latest} (you have {VERSION})")
+            if needs_exe:
+                self.banner_label.configure(text=f"Version {latest} is available and needs the new full download.")
+                self.banner_btn.configure(text="Open download page")
+            else:
+                self.banner_label.configure(text=f"Update available: version {latest} (you have {VERSION})")
+                self.banner_btn.configure(text="Install update")
             self.banner.pack(fill="x", before=self.status_label)
             self.log.info("Update available: %s", latest)
         else:
@@ -1063,6 +1081,9 @@ class App:
 
     def install_available_update(self) -> None:
         if not self._update_info:
+            return
+        if self._update_info[1] == "exe":
+            webbrowser.open(f"https://github.com/{UPDATE_REPO}/releases")
             return
         self.banner_btn.state(["disabled"])
         self.banner_label.configure(text="Downloading update...")
@@ -1083,9 +1104,14 @@ class App:
 
     def _install_zip(self, path: Path, confirm: bool) -> None:
         try:
-            newv = updater.inspect_zip(path)
+            newv, min_rt = updater.inspect_zip(path)
         except Exception as e:
             messagebox.showerror("Update", f"That isn't an Anger Management update:\n{e}")
+            return
+        try:
+            updater.check_runtime(min_rt)
+        except updater.RuntimeTooOld as e:
+            messagebox.showerror("Update", str(e))
             return
         if confirm:
             older = updater.parse_version(newv) < updater.parse_version(VERSION)
@@ -1271,7 +1297,56 @@ class App:
         self.root.destroy()
 
 
+def selftest() -> int:
+    """Check that the runtime works (devices, MP3, sounds, Tk, speech). Writes logs/selftest.txt."""
+    lines, ok = [], True
+
+    def step(name, fn):
+        nonlocal ok
+        t0 = time.perf_counter()
+        try:
+            res = fn()
+            lines.append(f"OK    {name} ({time.perf_counter() - t0:.2f}s) {res or ''}")
+        except Exception as e:
+            ok = False
+            lines.append(f"FAIL  {name}: {type(e).__name__}: {e}")
+
+    lines.append(f"Anger Management {VERSION}, runtime {updater.runtime_version()}, Python {sys.version.split()[0]}")
+    import sounddevice
+    import soundfile
+
+    step("audio devices", lambda: f"{len(list_devices('input'))} inputs, {len(list_devices('output'))} outputs")
+    step("mp3 support", lambda: "yes" if "MP3" in soundfile.available_formats() else (_ for _ in ()).throw(RuntimeError("no MP3")))
+    step("built-in sounds", lambda: ", ".join(n for n in SoundLibrary(APP_DIR / "sounds").names() if SoundLibrary(APP_DIR / "sounds").render(n, 0.5)[0].size))
+
+    def tk_check():
+        r = tk.Tk()
+        r.withdraw()
+        r.update()
+        r.destroy()
+    step("window toolkit", tk_check)
+    step("speech software", lambda: "installed" if sd_mod.speech_deps_installed() else "not installed")
+
+    def whisper():
+        present = [(l, r) for (l, q), r in sd_mod.MODELS.items() if sd_mod.model_present(APP_DIR, r)]
+        if not present:
+            return "no models downloaded (skipped)"
+        from faster_whisper import WhisperModel
+        lang, repo = present[0]
+        m = WhisperModel(repo, device="cpu", compute_type="int8", cpu_threads=2,
+                         download_root=str(sd_mod.models_dir(APP_DIR)), local_files_only=True)
+        segs, _ = m.transcribe(np.zeros(16000, np.float32), language=lang, beam_size=1, without_timestamps=True)
+        list(segs)
+        return f"{repo} loaded and ran"
+    step("speech model", whisper)
+    LOG_DIR.mkdir(exist_ok=True)
+    (LOG_DIR / "selftest.txt").write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return 0 if ok else 1
+
+
 def main() -> None:
+    if "--selftest" in sys.argv:
+        sys.exit(selftest())
     try:
         from ctypes import windll
         windll.shcore.SetProcessDpiAwareness(1)
