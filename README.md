@@ -5,7 +5,7 @@ A small Windows app that listens to your microphone and **beeps at you when you 
 Optional extras:
 - **Slur recognition** in Swedish and/or English, with a bleep when you use one.
 - **Voice chat bleeps**: people in Discord or Teams hear the alarm or the slur bleeps through a virtual cable.
-- **Fun stuff**: funny sounds, spoken warnings, chipmunk voice in voice chat, a swear jar, calm streaks and achievements.
+- **Fun stuff**: funny sounds, spoken warnings by 7 voice characters, voice effects and time-outs in voice chat, hold music, a soundboard, a swear jar, calm streaks and achievements.
 
 Everything runs on your own computer. Audio is never recorded, saved or uploaded.
 
@@ -36,9 +36,11 @@ You can run the guide again any time: **App tab → Run setup guide**.
 |---|---|
 | Detection | Microphone, anger threshold, calm-down time, ignore the mic while the alarm plays |
 | Sound | Alarm sound (beeps, funny sounds, spoken warnings or your own **MP3/WAV/OGG/FLAC**), volume, speaker device, escalation, where the alarm plays (speakers and/or voice chat) |
-| Slurs | Turn recognition on/off, language, accuracy, **Bleep slurs on/off**, where slur bleeps go (voice chat and/or speakers), bleep sound, swear words, make slurs set off the anger alarm, **Word list...** |
+| Slurs | Turn recognition on/off, language, accuracy, **Bleep slurs on/off**, where slur bleeps go (voice chat and/or speakers), bleep sound, swear words, make slurs set off the anger alarm, **Word list...**, **Live transcript...**, bleeping out the word itself (voice delay) |
 | Voice chat | Send your mic and the bleeps to a virtual cable, **Install VB-Cable** button |
-| Fun | Chipmunk mode, shaking/flashing window, swear jar, achievement fanfare |
+| Fun | Voice character and language, situation comments, what happens when you calm down, shaking/flashing window, swear jar, achievement fanfare |
+| Pranks | Voice effects in voice chat (while angry / after a slur), time-out, hold music |
+| Soundboard | 9 sounds on global hotkeys |
 | App | Always on top, start with Windows, setup guide, logs, **export/import settings**, version and updates |
 
 **Bleep only slurs in voice chat:** on the Sound tab, untick *Voice chat* under "Play alarm on". On the Slurs tab, tick *Bleep slurs* and *Voice chat*.
@@ -50,14 +52,18 @@ You can run the guide again any time: **App tab → Run setup guide**.
   - English uses OpenAI's Whisper.
   - "Both" first checks which language each sentence is in, then transcribes it with that language's model only. (Running the English model on Swedish speech made it hear English swear words that weren't said.)
 - **Processor only:** it never uses the graphics card. It only works while you're talking: speech is split into phrases at pauses, and each phrase is transcribed once.
-  - *Light* costs about 0.5 s of CPU per phrase, per language.
+  - *Light* costs about 0.5 s of CPU per phrase.
   - *Accurate* costs about 3× that.
+  - With both languages, a quick language check (~0.2 s) comes first.
 - **Nothing is installed or downloaded unless you turn it on.** The first time, it installs ~150 MB of speech software and downloads the model:
   - Light: about 145 MB per language.
   - Accurate: about 465 MB per language.
+  - Both languages with Accurate also need the 145 MB language-check model.
 - **Privacy:** sentences are checked against the word list and thrown away. They're never saved. The **Live transcript** window (Slurs tab) shows them while it's open, from memory only. The log records the caught word, and History shows it masked (`n****r`) unless you tick **Show words**.
-- **No feedback loop:** while a bleep or the alarm plays on your speakers, the speech recognition ignores the mic. Otherwise it could "hear" a word in the beep and bleep again forever. This uses the *Ignore the mic while the alarm plays* option on the Detection tab. If you turn that off, use headphones.
-- **Timing:** the bleep comes right *after* the word. It can't cut the word out before others hear it, because that would require delaying your voice by several seconds.
+- **No feedback loop:** while a bleep or the alarm plays on your speakers, the speech recognition ignores the mic. Otherwise it could "hear" a word in the beep and bleep again forever. The app measures how long its own sound takes to come back into the mic (speaker delay plus room echo) and ignores the mic for that long after each sound. This uses the *Ignore the mic while the alarm plays* option on the Detection tab. If you turn that off, use headphones.
+- **Timing:** normally the bleep comes right *after* the word (with *Light*, usually within a second). Recognition starts while you're still talking, so long sentences don't hold it up.
+- **Bleep out the word itself:** Slurs tab → *Bleep out the word itself in voice chat by delaying my voice*. Your voice in voice chat is delayed (1-3 s) so the app has time to recognise a word *before* your friends hear it, and replaces exactly that word with a bleep. With *Light*, 1.5 s catches almost every word; *Accurate* needs about 3 s. If a word is recognised too late, it gets the normal bleep after it.
+- **Speed:** *Light* is about 2-3× faster than *Accurate*, and "Both" languages costs only a little more than one (a small model picks the language for each sentence first).
 - **Word list:** Slurs tab → **Word list...** opens a searchable list of every word.
   - **Pools:** turn a whole group on or off (Swedish slurs, English slurs, Swedish swears, English swears, your own words). Pools work for any language you recognize, so English slurs can be caught in Swedish speech too.
   - **Single words:** double-click a word (or select several and click *Turn off*) to switch it off or on. *All shown off* switches every word the search shows.
@@ -67,12 +73,26 @@ You can run the guide again any time: **App tab → Run setup guide**.
 
 ## Fun stuff
 
-- **Funny sounds:** duck quack, airhorn, sad trombone, bonk, boing, raspberry and slide whistle. **Random funny** picks a different one each time. Try it as the slur bleep.
-- **Spoken warnings:** *Voice: Swedish* / *Voice: English* as the alarm sound. It starts with "Lugna ner dig." and gets more desperate the angrier you get. *Voice reaction* ("Mamma skulle skämmas.") is made for the slur sound.
-- **Chipmunk mode** (Fun tab): while the alarm is going, your voice in voice chat is pitched up. The angrier you are, the squeakier you get. It needs the voice chat cable set up.
-- **Shake and flash:** the window shakes and flashes red while the alarm is going.
+- **Funny sounds:** duck quack, airhorn, sad trombone, bonk, boing, raspberry, slide whistle, slow clap and applause. **Random funny** picks a different one each time. Try it as the slur bleep.
+- **Spoken warnings:** *Voice: Swedish* / *Voice: English* as the alarm sound. It starts with "Lugna ner dig." and gets more desperate the angrier you get. *Voice reaction* is made for the slur sound, with different lines for slurs and swear words.
+- **Voice characters** (Fun tab): Standard, Disappointed mum, Sports commentator, Drill sergeant, Zen guide, News anchor, Robot, or Random (a new one each time you get angry). Every character speaks Swedish and English. *Hear it* plays a sample.
+- **Situation comments** (Fun tab): when you get angry in the middle of the night, right after a long calm streak, or for the 2nd/3rd time today, the character says so first.
+- **When you calm down** (Fun tab): praise, a slow clap, applause, or praise + slow clap.
+- **Shake and flash:** the window shakes and flashes red while the alarm is going. Turn them off on the Fun tab if they bother you.
 - **Swear jar:** set a fine per bad word (and optionally per anger episode) and a currency. The main window shows what you owe. Click *I paid up* once you've paid. The History window shows each day's fine.
-- **Calm streak and achievements:** the main window shows how long you've stayed calm. 15 achievements (Rage quit, Meltdown, Potty mouth, Zen master...) pop up with a fanfare. See them with the **Achievements** button.
+- **Calm streak and achievements:** the main window shows how long you've stayed calm. 17 achievements (Rage quit, Meltdown, Potty mouth, Silenced, Zen master...) pop up with a fanfare. See them with the **Achievements** button.
+
+### Pranks (voice chat only)
+
+These change what people in voice chat hear, so they need the virtual cable set up.
+
+- **Voice effects:** Chipmunk, Demon, Robot, Echo or Random. One for while you're angry (chipmunk gets squeakier the angrier you are), and one for a few seconds after a slur.
+- **Time-out:** after a slur (optionally swear words too) you're muted in voice chat for 3-15 s. Everyone hears an announcement by your character, and a blip when you're back. The main window counts down. A slur effect starts after the time-out ends.
+- **Hold music:** while the alarm is going, voice chat gets "please hold while they calm down" and cheesy bossa nova until you've calmed down.
+
+### Soundboard
+
+Soundboard tab: pick a sound for each of the 9 slots and tick *Hotkeys*. Then **Ctrl+Alt+1...9** (number row or numpad) plays a slot, even while a game has focus, and **Ctrl+Alt+0** stops it. Choose where it plays (voice chat and/or speakers) and a different key combination if Ctrl+Alt clashes with something. Keys another program already uses are shown on the tab. The soundboard works while the app is listening.
 
 ## Voice chat bleeps (virtual mic)
 
@@ -142,12 +162,13 @@ These combine into a 0–100 score that rises fast and falls slowly. Beeping sta
 |---|---|
 | `app.py` | Window, setup guide, alarm, history, updates UI |
 | `anger_detector.py` | Voice analysis (pure numpy) |
-| `audio_io.py` | Devices, mic input, speaker / virtual-cable output |
+| `audio_io.py` | Devices, mic input, speaker / virtual-cable output, voice effects, voice delay, echo measuring |
 | `sounds.py` | Built-in sounds and MP3 loading |
 | `slur_detector.py` | Optional speech recognition, word pools and word matching |
 | `word_editor.py` | The Word list window |
 | `fun.py` | Swear jar, calm streaks and achievements |
-| `sounds/_voice-*.mp3` | Spoken warning clips (the app's own; your sounds go next to them) |
+| `hotkeys.py` | Global hotkeys for the soundboard |
+| `sounds/_voice-<character>-<language>-<group>-<n>.mp3` | Spoken clips (the app's own; your sounds go next to them) |
 | `logbook.py` | App log and events CSV |
 | `updater.py` | Installing update zips and GitHub updates |
 | `version.py` | Version number, update repo, minimum exe runtime |

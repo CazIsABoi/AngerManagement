@@ -24,6 +24,7 @@ import time
 import tkinter as tk
 import webbrowser
 from collections import deque
+from datetime import datetime
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 
@@ -32,8 +33,9 @@ import numpy as np
 from anger_detector import AngerAnalyzer, Baseline, Reading
 from audio_io import DEFAULT_DEVICE, AudioEngine, find_device, guess_virtual_cable, list_devices
 from logbook import EventLog, fmt_duration, setup_logging
-from sounds import REF_SR, SoundLibrary
+from sounds import PERSONAS, RANDOM_PERSONA, REF_SR, SoundLibrary
 import fun
+import hotkeys
 import slur_detector as sd_mod
 import updater
 from word_editor import WordListWindow
@@ -82,7 +84,23 @@ DEFAULTS = {
     "baseline": {},
     "last_update_check": 0,
     "word_pools": {},
-    "chipmunk": False,
+    "anger_effect": "off",
+    "slur_effect": "off",
+    "slur_effect_seconds": 5.0,
+    "voice_persona": "std",
+    "voice_lang": "sv",
+    "situational": True,
+    "calm_reaction": "off",
+    "timeout_enabled": False,
+    "timeout_seconds": 6.0,
+    "timeout_swears": False,
+    "hold_music": False,
+    "censor_delay": 0.0,
+    "soundboard_enabled": False,
+    "soundboard_mod": "ctrl+alt",
+    "soundboard": [""] * 9,
+    "soundboard_to_vmic": True,
+    "soundboard_to_speakers": True,
     "shake_window": True,
     "flash_window": True,
     "jar_enabled": True,
@@ -92,8 +110,21 @@ DEFAULTS = {
     "achievement_sound": True,
     "achievement_to_vmic": False,
     "fun": {},
-    "settings_version": 2,
+    "settings_version": 3,
 }
+EFFECTS = [("off", "Off"), ("chipmunk", "Chipmunk"), ("demon", "Demon"), ("robot", "Robot"), ("echo", "Echo"),
+           ("random", "Random")]
+CALM_REACTIONS = [("off", "Nothing"), ("praise", "Praise"), ("slowclap", "Slow clap"), ("applause", "Applause"),
+                  ("praise_clap", "Praise + slow clap")]
+CENSOR_DELAYS = [(0.0, "Off"), (1.0, "1 s"), (1.5, "1.5 s"), (2.0, "2 s"), (3.0, "3 s")]
+TIMEOUTS = [(3.0, "3 s"), (5.0, "5 s"), (6.0, "6 s"), (8.0, "8 s"), (10.0, "10 s"), (15.0, "15 s")]
+EFFECT_SECONDS = [(3.0, "3 s"), (5.0, "5 s"), (8.0, "8 s"), (10.0, "10 s"), (15.0, "15 s")]
+# Settings that must be one of a few values (checked when loading or importing).
+ENUMS = {"anger_effect": [v for v, _ in EFFECTS], "slur_effect": [v for v, _ in EFFECTS],
+         "calm_reaction": [v for v, _ in CALM_REACTIONS], "voice_lang": ["sv", "en"],
+         "voice_persona": [p for p, _ in PERSONAS] + [RANDOM_PERSONA], "soundboard_mod": list(hotkeys.MODIFIERS),
+         "slur_quality": ["light", "accurate"]}
+SITUATION_COOLDOWN = 300      # seconds before the same situational line can come again
 
 BG, PANEL, FG, DIM = "#1e1f24", "#2a2c33", "#e8e8ea", "#9a9ca5"
 GREEN, YELLOW, RED, BLUE = "#3ecf6e", "#f2c94c", "#eb5757", "#5aa9e6"
@@ -161,17 +192,36 @@ class AlarmController(threading.Thread):
         self.gate_until = 0.0
         self._shots: queue.Queue = queue.Queue()
         self._stop = threading.Event()
+        self._skip = threading.Event()      # cut the current one-shot short (soundboard)
 
-    def play_once(self, name: str, speakers: bool = True, vmic: bool = False, intensity: float = 0.5) -> None:
-        self._shots.put((name, speakers, vmic, intensity))
+    def play_once(self, name: str, speakers: bool = True, vmic: bool = False, intensity: float = 0.5,
+                  variant: str = "") -> None:
+        self._shots.put((name, speakers, vmic, intensity, variant))
+
+    def stop_all(self) -> None:
+        """Drop queued one-shots and silence what's playing (soundboard stop key)."""
+        try:
+            while True:
+                self._shots.get_nowait()
+        except queue.Empty:
+            pass
+        self._skip.set()
+        self._stop_clips()
+
+    def echo_lag(self, sp) -> float:
+        """How long our sound takes to come back into the mic: measured if possible, else a guess."""
+        echo = self.engine.echo
+        return echo.lag if echo.measured else max(echo.lag, sp.latency + 0.15)
 
     def _play(self, clip: np.ndarray, speakers: bool, vmic: bool) -> float:
         sp, vm = self.engine.sinks()
         dur = len(clip) / REF_SR
         if speakers and sp is not None:
+            now = time.monotonic()
             sp.play(clip, self.volume)
+            self.engine.echo.played(now, clip)
             if self.gate:
-                self.gate_until = max(self.gate_until, time.monotonic() + dur + sp.latency + GATE_TAIL)
+                self.gate_until = max(self.gate_until, now + dur + self.echo_lag(sp) + GATE_TAIL)
         if vmic and vm is not None:
             vm.play(clip, self.volume)
         return dur
@@ -185,9 +235,12 @@ class AlarmController(threading.Thread):
         was_active = False
         while not self._stop.is_set():
             try:
-                name, sp, vm, i = self._shots.get_nowait()
-                clip, _ = self.library.render(name, i, escalate=False)
-                self._stop.wait(self._play(clip, sp, vm))
+                name, sp, vm, i, variant = self._shots.get_nowait()
+                clip, _ = self.library.render(name, i, escalate=False, variant=variant)
+                self._skip.clear()
+                deadline = time.monotonic() + self._play(clip, sp, vm)
+                while time.monotonic() < deadline and not self._stop.is_set() and not self._skip.is_set():
+                    self._stop.wait(0.02)
                 continue
             except queue.Empty:
                 pass
@@ -198,6 +251,7 @@ class AlarmController(threading.Thread):
                 while time.monotonic() < deadline and not self._stop.is_set():
                     if not self.active or self.muted:
                         self._stop_clips()
+                        was_active = False
                         break
                     if not self._shots.empty():
                         break
@@ -218,6 +272,10 @@ def _compatible(key: str, value) -> bool:
     d = DEFAULTS[key]
     if key == "slur_languages":
         return isinstance(value, list) and bool(value) and all(v in ("sv", "en") for v in value)
+    if key == "soundboard":
+        return isinstance(value, list) and len(value) == 9 and all(isinstance(v, str) for v in value)
+    if key in ENUMS:
+        return value in ENUMS[key]
     if isinstance(d, bool):
         return isinstance(value, bool)
     if isinstance(d, (int, float)):
@@ -413,7 +471,7 @@ class SetupWizard(tk.Toplevel):
         ttk.Label(opts, text="Accuracy").pack(anchor="w")
         r2 = ttk.Frame(opts)
         r2.pack(anchor="w", pady=(2, 8))
-        for val, txt in (("light", "Light (recommended)"), ("accurate", "Accurate (uses ~3x more CPU)")):
+        for val, txt in (("light", "Light (fastest, recommended)"), ("accurate", "Accurate (slower: words get bleeped later)")):
             ttk.Radiobutton(r2, text=txt, value=val, variable=self.v_quality, command=self._update_info).pack(side="left", padx=(0, 16))
         ttk.Checkbutton(opts, text="Bleep on my speakers when I say one", variable=self.v_slur_spk).pack(anchor="w")
         ttk.Checkbutton(opts, text="Also catch swear words", variable=self.v_swears).pack(anchor="w", pady=(0, 8))
@@ -440,9 +498,8 @@ class SetupWizard(tk.Toplevel):
 
     def _update_info(self):
         quality = self.v_quality.get()
-        missing = [r for _, r in sd_mod.models_for(self._langs(), quality) if not sd_mod.model_present(APP_DIR, r)]
-        mb = sd_mod.MODEL_MB[quality] * len(missing)
-        per = {"light": 0.5, "accurate": 1.8}[quality] * len(self._langs())
+        mb = sd_mod.download_size_mb(self._langs(), quality, APP_DIR)
+        per = {"light": 0.5, "accurate": 1.8}[quality]
         extra = "" if sd_mod.speech_deps_installed() else " plus ~150 MB of speech software"
         if mb or extra:
             dl = f"One-time download: about {mb} MB{extra}." if mb else f"One-time download:{extra}."
@@ -492,7 +549,7 @@ class SetupWizard(tk.Toplevel):
             lang = {"sv": "Swedish", "en": "English", "both": "Swedish + English"}[self.v_lang.get()]
             lines.append(f"Slur recognition: on ({lang}, {self.v_quality.get()})")
             if not self._models_ready():
-                lines.append(f"    The speech model (~{sd_mod.download_size_mb(self._langs(), self.v_quality.get())} MB) "
+                lines.append(f"    The speech model (~{sd_mod.download_size_mb(self._langs(), self.v_quality.get(), APP_DIR)} MB) "
                              "downloads in the background after you click Finish.")
         else:
             lines.append("Slur recognition: off")
@@ -505,7 +562,7 @@ class SetupWizard(tk.Toplevel):
 
     def _models_ready(self) -> bool:
         return sd_mod.speech_deps_installed() and all(
-            sd_mod.model_present(APP_DIR, r) for _, r in sd_mod.models_for(self._langs(), self.v_quality.get()))
+            sd_mod.model_present(APP_DIR, r) for r in sd_mod.required_repos(self._langs(), self.v_quality.get()))
 
     def _finish(self):
         s = self.app.settings
@@ -749,6 +806,17 @@ class App:
         self._toast_job = None
         self.transcript: deque = deque(maxlen=300)   # (time, lang, text, hits, seconds) - memory only
         self.transcript_count = 0
+        self.choices: dict[str, tuple[tk.StringVar, dict]] = {}   # settings shown as labelled comboboxes
+        self._timeout_until = 0.0         # voice muted in voice chat until then (time-out)
+        self._fx_until = 0.0              # slur voice effect active until then
+        self._fx_mode = "off"
+        self._fx_pending: tuple[str, float] | None = None   # slur effect waiting for the time-out to end
+        self._episode_fx = "off"          # anger effect for this episode ("Random" picks one per episode)
+        self._hold_sink = None            # the sink hold music is looping on
+        self._last_situation: dict[str, float] = {}
+        self._hotkeys: hotkeys.HotkeyThread | None = None
+        self._hotkey_sig = None
+        self.soundboard_status = ""
 
         self.analyzer: AngerAnalyzer | None = None
         self.detector: sd_mod.SlurDetector | None = None
@@ -768,7 +836,7 @@ class App:
 
         root.title("Anger Management")
         root.configure(bg=BG)
-        root.minsize(660, 640)
+        root.minsize(660, 660)
         if self.settings["geometry"]:
             try:
                 root.geometry(self.settings["geometry"])
@@ -801,6 +869,11 @@ class App:
             s.update({k: v for k, v in saved.items() if k in DEFAULTS})
             if saved and saved.get("settings_version", 1) < 2:
                 s["slur_to_speakers"] = True   # 1.1/1.2 defaulted to voice-chat-only slur bleeps
+            if saved.get("chipmunk") and "anger_effect" not in saved:
+                s["anger_effect"] = "chipmunk"  # 1.3 had a chipmunk checkbox
+            for k in list(s):
+                if k in saved and not _compatible(k, s[k]):
+                    s[k] = copy.deepcopy(DEFAULTS[k])
             s["settings_version"] = DEFAULTS["settings_version"]
         except Exception:
             pass
@@ -847,6 +920,26 @@ class App:
         v.trace_add("write", changed)
         return v
 
+    def _choice(self, parent, key: str, options: list, width: int = 14, on_change=None) -> ttk.Combobox:
+        """A read-only combobox showing labels for settings[key]'s possible values."""
+        to_label = dict(options)
+        to_value = {label: value for value, label in options}
+        v = tk.StringVar(value=to_label.get(self.settings[key], options[0][1]))
+
+        def changed(*_):
+            self.settings[key] = to_value.get(v.get(), options[0][0])
+            self._push_live_settings()
+            self._save_soon()
+            if on_change and not self._applying:
+                on_change()
+        v.trace_add("write", changed)
+        self.choices[key] = (v, to_label)
+        return ttk.Combobox(parent, textvariable=v, values=[label for _, label in options], state="readonly", width=width)
+
+    def _random_persona(self) -> str:
+        have = self.library.personas()
+        return random.choice(have) if have else "std"
+
     def _push_live_settings(self) -> None:
         """Settings that take effect immediately (read by other threads as plain values)."""
         s, a = self.settings, self.alarm
@@ -856,7 +949,14 @@ class App:
         a.gate = s["gate"]
         a.to_speakers = s["anger_to_speakers"]
         a.to_vmic = s["anger_to_vmic"] and s["vmic_enabled"]
+        if not self.alarming or s["voice_persona"] != RANDOM_PERSONA:
+            self.library.persona = s["voice_persona"] if s["voice_persona"] != RANDOM_PERSONA else self._random_persona()
+        pt = self.engine.passthrough
+        if pt is not None:
+            pt.set_delay(s["censor_delay"])
         self.root.attributes("-topmost", bool(s["always_on_top"]))
+        if hasattr(self, "sb_boxes"):
+            self.root.after_idle(self._sync_hotkeys)
 
     def apply_settings(self, restart_audio: bool = False) -> None:
         """Re-read everything from self.settings (after setup, or when devices change)."""
@@ -867,6 +967,10 @@ class App:
                     var.set(self.settings[key])
         finally:
             self._applying = False
+        for key, (var, to_label) in self.choices.items():
+            label = to_label.get(self.settings[key])
+            if label is not None and var.get() != label:
+                var.set(label)
         langs = self.settings["slur_languages"]
         self.v_slur_lang.set("both" if len(langs) > 1 else langs[0])
         self._refresh_sound_lists()
@@ -1017,6 +1121,13 @@ class App:
         ttk.Checkbutton(row, text="A slur sets off the anger alarm", variable=V["slur_triggers_alarm"]).pack(side="left", padx=12)
         ttk.Button(row, text="Word list...", command=self._edit_words).pack(side="left")
         ttk.Button(row, text="Live transcript...", command=self._open_transcript).pack(side="left", padx=6)
+        row = ttk.Frame(t)
+        row.grid(row=4, column=0, columnspan=3, sticky="w", pady=(6, 0))
+        ttk.Label(row, text="Bleep out the word itself in voice chat by delaying my voice:").pack(side="left")
+        self._choice(row, "censor_delay", CENSOR_DELAYS, width=6).pack(side="left", padx=6)
+        wrap_label(t, "Friends hear you a little later, but hear a bleep instead of the word. With Light accuracy "
+                      "1.5 s catches almost every word; Accurate needs about 3 s.", width=600
+                   ).grid(row=5, column=0, columnspan=3, sticky="w")
 
         # Voice chat tab
         t = ttk.Frame(nb, padding=12)
@@ -1038,18 +1149,24 @@ class App:
         nb.add(t, text="Fun")
         row = ttk.Frame(t)
         row.pack(fill="x")
-        V["chipmunk"] = self._var("chipmunk", B)
-        ttk.Checkbutton(row, text="Chipmunk mode: my voice in voice chat goes squeaky while I'm angry",
-                        variable=V["chipmunk"]).pack(side="left")
-        self.chipmunk_note = ttk.Label(row, style="Dim.TLabel")
-        self.chipmunk_note.pack(side="left", padx=8)
+        ttk.Label(row, text="Voice character:").pack(side="left")
+        self._choice(row, "voice_persona", PERSONAS + [(RANDOM_PERSONA, "Random")], width=20).pack(side="left", padx=6)
+        ttk.Label(row, text="Language:").pack(side="left", padx=(8, 0))
+        self._choice(row, "voice_lang", [("sv", "Swedish"), ("en", "English")], width=9).pack(side="left", padx=6)
+        ttk.Button(row, text="Hear it", command=self._preview_persona).pack(side="left")
         row = ttk.Frame(t)
         row.pack(fill="x", pady=(6, 0))
+        V["situational"] = self._var("situational", B)
+        ttk.Checkbutton(row, text="Comment on the situation (again? at night? after a calm streak?)",
+                        variable=V["situational"]).pack(side="left")
+        row = ttk.Frame(t)
+        row.pack(fill="x", pady=(6, 0))
+        ttk.Label(row, text="When I calm down:").pack(side="left")
+        self._choice(row, "calm_reaction", CALM_REACTIONS, width=18).pack(side="left", padx=6)
         V["shake_window"] = self._var("shake_window", B)
-        ttk.Checkbutton(row, text="Shake the window", variable=V["shake_window"]).pack(side="left")
+        ttk.Checkbutton(row, text="Shake the window", variable=V["shake_window"]).pack(side="left", padx=(12, 0))
         V["flash_window"] = self._var("flash_window", B)
-        ttk.Checkbutton(row, text="Flash red", variable=V["flash_window"]).pack(side="left", padx=12)
-        ttk.Label(row, text="(while the alarm is going)", style="Dim.TLabel").pack(side="left")
+        ttk.Checkbutton(row, text="Flash red", variable=V["flash_window"]).pack(side="left", padx=8)
         row = ttk.Frame(t)
         row.pack(fill="x", pady=(10, 0))
         V["jar_enabled"] = self._var("jar_enabled", B)
@@ -1074,8 +1191,77 @@ class App:
         V["achievement_to_vmic"] = self._var("achievement_to_vmic", B)
         ttk.Checkbutton(row, text="...in voice chat too", variable=V["achievement_to_vmic"]).pack(side="left", padx=8)
         ttk.Button(row, text="Achievements", command=lambda: AchievementsWindow(self)).pack(side="right")
-        wrap_label(t, "Funny sounds (duck, airhorn, sad trombone...), \"Random funny\" and spoken warnings "
-                      "(\"Voice: Swedish\") are in the sound lists on the Sound and Slurs tabs.", width=600).pack(anchor="w", pady=(10, 0))
+        wrap_label(t, "The character speaks the \"Voice\" sounds in the Sound and Slurs lists, plus the comments. "
+                      "Comments and the calm-down reaction play where the anger alarm plays (Sound tab).",
+                   width=600).pack(anchor="w", pady=(10, 0))
+
+        # Pranks tab
+        t = ttk.Frame(nb, padding=12)
+        nb.add(t, text="Pranks")
+        self.pranks_note = ttk.Label(t, style="Dim.TLabel", foreground=YELLOW)
+        self.pranks_note.pack(anchor="w")
+        row = ttk.Frame(t)
+        row.pack(fill="x", pady=(4, 0))
+        ttk.Label(row, text="My voice in voice chat while I'm angry:").pack(side="left")
+        self._choice(row, "anger_effect", EFFECTS, width=10).pack(side="left", padx=6)
+        row = ttk.Frame(t)
+        row.pack(fill="x", pady=(6, 0))
+        ttk.Label(row, text="After a slur, my voice turns:").pack(side="left")
+        self._choice(row, "slur_effect", EFFECTS, width=10).pack(side="left", padx=6)
+        ttk.Label(row, text="for").pack(side="left")
+        self._choice(row, "slur_effect_seconds", EFFECT_SECONDS, width=5).pack(side="left", padx=6)
+        row = ttk.Frame(t)
+        row.pack(fill="x", pady=(10, 0))
+        V["timeout_enabled"] = self._var("timeout_enabled", B)
+        ttk.Checkbutton(row, text="Time-out: mute me in voice chat after a slur for", variable=V["timeout_enabled"]).pack(side="left")
+        self._choice(row, "timeout_seconds", TIMEOUTS, width=5).pack(side="left", padx=6)
+        V["timeout_swears"] = self._var("timeout_swears", B)
+        ttk.Checkbutton(row, text="swear words too", variable=V["timeout_swears"]).pack(side="left", padx=8)
+        wrap_label(t, "Everyone hears an announcement that you've been muted, and a blip when you're back.",
+                   width=600).pack(anchor="w")
+        row = ttk.Frame(t)
+        row.pack(fill="x", pady=(10, 0))
+        V["hold_music"] = self._var("hold_music", B)
+        ttk.Checkbutton(row, text="Hold music in voice chat while I'm angry (\"please hold while they calm down\")",
+                        variable=V["hold_music"]).pack(side="left")
+        wrap_label(t, "These only affect what people in voice chat hear, so they need the Voice chat tab set up. "
+                      "Bleeps, comments and time-out announcements use the character from the Fun tab.",
+                   width=600).pack(anchor="w", pady=(10, 0))
+
+        # Soundboard tab
+        t = ttk.Frame(nb, padding=12)
+        nb.add(t, text="Soundboard")
+        row = ttk.Frame(t)
+        row.pack(fill="x")
+        V["soundboard_enabled"] = self._var("soundboard_enabled", B)
+        ttk.Checkbutton(row, text="Hotkeys (work in games too):", variable=V["soundboard_enabled"]).pack(side="left")
+        self._choice(row, "soundboard_mod", list(hotkeys.MODIFIER_LABELS.items()), width=13).pack(side="left", padx=6)
+        ttk.Label(row, text="+ 1-9 plays, + 0 stops").pack(side="left")
+        row = ttk.Frame(t)
+        row.pack(fill="x", pady=(6, 0))
+        ttk.Label(row, text="Play on:").pack(side="left")
+        V["soundboard_to_vmic"] = self._var("soundboard_to_vmic", B)
+        ttk.Checkbutton(row, text="Voice chat", variable=V["soundboard_to_vmic"]).pack(side="left", padx=4)
+        V["soundboard_to_speakers"] = self._var("soundboard_to_speakers", B)
+        ttk.Checkbutton(row, text="Speakers", variable=V["soundboard_to_speakers"]).pack(side="left")
+        self.sb_status = ttk.Label(row, style="Dim.TLabel")
+        self.sb_status.pack(side="left", padx=12)
+        grid = ttk.Frame(t)
+        grid.pack(fill="x", pady=(8, 0))
+        self.sb_vars: list[tk.StringVar] = []
+        self.sb_boxes: list[ttk.Combobox] = []
+        for i in range(9):
+            r_, c_ = divmod(i, 3)
+            cell = ttk.Frame(grid)
+            cell.grid(row=r_, column=c_, sticky="w", padx=(0, 10), pady=2)
+            ttk.Label(cell, text=f"{i + 1}", width=2).pack(side="left")
+            v = tk.StringVar(value=self.settings["soundboard"][i])
+            v.trace_add("write", lambda *_, k=i, var=v: self._set_slot(k, var.get()))
+            self.sb_vars.append(v)
+            box = ttk.Combobox(cell, textvariable=v, state="readonly", width=15)
+            box.pack(side="left")
+            self.sb_boxes.append(box)
+            ttk.Button(cell, text="\u25b6", width=2, command=lambda k=i: self.play_slot(k, preview=True)).pack(side="left", padx=2)
 
         # App tab
         t = ttk.Frame(nb, padding=12)
@@ -1119,6 +1305,11 @@ class App:
         names = self.library.names()
         self.sound_box["values"] = names
         self.slur_sound_box["values"] = names
+        for box in getattr(self, "sb_boxes", []):
+            box["values"] = [""] + names
+        for i, v in enumerate(getattr(self, "sb_vars", [])):
+            if v.get() != self.settings["soundboard"][i]:
+                v.set(self.settings["soundboard"][i])
 
     # ---------------------------------------------------------------- audio
     def start_audio(self) -> None:
@@ -1152,6 +1343,8 @@ class App:
                 messagebox.showerror("Audio error", f"Couldn't open the microphone:\n{err}")
                 return
         self.analyzer = AngerAnalyzer(self.engine.sr, self.baseline)
+        self._hold_sink = None
+        self._push_live_settings()
         self.fun.listening(time.monotonic())
         self.listen_btn.configure(text="Stop listening")
         if not self.baseline.calibrated and self._calib_end is None:
@@ -1166,15 +1359,16 @@ class App:
         else:
             self.start_audio()
 
-    def _on_block(self, t: float, block: np.ndarray) -> None:   # audio worker thread
+    def _on_block(self, t: float, block: np.ndarray, idx: int = 0) -> None:   # audio worker thread
         a = self.analyzer
         if a is None:
             return
+        self.engine.echo.mic(t, block, self.engine.sr)
         hold = (t - 0.05) < self.alarm.gate_until
         r = a.process(block, t, hold=hold)
         det = self.detector
         if det is not None:
-            det.feed(block, self.engine.sr, r.level_db, r.noise_floor_db, gated=hold)
+            det.feed(block, self.engine.sr, r.level_db, r.noise_floor_db, gated=hold, idx=idx)
         with self._lock:
             self._latest = (r, hold)
 
@@ -1208,10 +1402,10 @@ class App:
                         self.log.error("pip failed: %s", out)
                         self.slur_status = "error: couldn't install speech software (see logs)"
                         return
-                repos = [r for _, r in sd_mod.models_for(langs, quality)]
+                repos = sd_mod.required_repos(langs, quality)
                 missing = [r for r in repos if not sd_mod.model_present(APP_DIR, r)]
                 if missing:
-                    total = sd_mod.MODEL_MB[quality] * len(missing)
+                    total = max(1, sd_mod.download_size_mb(langs, quality, APP_DIR))
                     start_mb = sd_mod.folder_size_mb(sd_mod.models_dir(APP_DIR)) if sd_mod.models_dir(APP_DIR).exists() else 0
                     done = threading.Event()
 
@@ -1247,18 +1441,52 @@ class App:
 
         threading.Thread(target=prepare, daemon=True, name="slur-setup").start()
 
-    def _on_slur(self, word: str, lang: str) -> None:   # detector thread
+    def _on_slur(self, word: str, lang: str, span: tuple[int, int] | None = None) -> None:   # detector thread
         s = self.settings
+        kind = sd_mod.word_category(word)
         self.events.slur(sd_mod.mask(word), lang, word)
         self._slur_flash = (time.monotonic(), sd_mod.mask(word))
+        vm_ok = bool(s["vmic_enabled"] and self.engine.vmic is not None)
+        censored = False
+        pt = self.engine.passthrough
+        if s["slur_bleep"] and span and pt is not None and s["censor_delay"] > 0 and s["slur_to_vmic"]:
+            pad = int(0.08 * self.engine.sr)
+            censored = pt.censor(span[0] - pad, span[1] + pad)
+            if not censored:
+                self.log.info("Word recognised too late to bleep it out of the delayed voice; bleeping over it")
         if s["slur_bleep"]:
-            vmic = bool(s["slur_to_vmic"] and s["vmic_enabled"] and self.engine.vmic is not None)
+            # A plain bleep is redundant when the word itself was already bleeped out of the voice.
+            vmic = bool(s["slur_to_vmic"] and vm_ok and not (censored and s["slur_sound"] == "Censor bleep"))
             # If voice chat isn't set up/working, bleep locally so it's never silent.
-            speakers = bool(s["slur_to_speakers"] or not vmic)
-            self.alarm.play_once(s["slur_sound"], speakers=speakers, vmic=vmic)
+            speakers = bool(s["slur_to_speakers"] or not (s["slur_to_vmic"] and vm_ok))
+            if vmic or speakers:
+                self.alarm.play_once(s["slur_sound"], speakers=speakers, vmic=vmic, variant=kind)
         if s["slur_triggers_alarm"] and self.analyzer is not None:
             self.analyzer.boost(s["threshold"] + 15)
-        self._ui_q.put(("word", self.alarming))
+        self._ui_q.put(("word", (self.alarming, kind)))
+
+    def _punish(self, kind: str) -> None:
+        """Time-out and voice effect after a bad word (voice chat only)."""
+        s = self.settings
+        pt = self.engine.passthrough
+        if pt is None or self.engine.vmic is None:
+            return
+        now = time.monotonic()
+        effect = s["slur_effect"]
+        if effect == "random":
+            effect = random.choice(["chipmunk", "demon", "robot", "echo"])
+        if s["timeout_enabled"] and (kind == "slur" or s["timeout_swears"]) and now >= self._timeout_until:
+            secs = float(s["timeout_seconds"])
+            self._timeout_until = pt.mute_until = now + secs
+            self.alarm.play_once("Mute", speakers=True, vmic=True)
+            self.alarm.play_once(f"@muted:{s['voice_lang']}", speakers=True, vmic=True)
+            self.log.info("Time-out: muted in voice chat for %.0f s", secs)
+            self._achieved(self.fun.timeout())
+        if effect != "off":
+            if now < self._timeout_until:
+                self._fx_pending = (effect, float(s["slur_effect_seconds"]))   # starts when the time-out ends
+            else:
+                self._fx_mode, self._fx_until = effect, now + float(s["slur_effect_seconds"])
 
     def _on_text(self, text: str, lang: str, hits: list[str], secs: float) -> None:   # detector thread
         self.transcript.append((time.strftime("%H:%M:%S"), lang, text, hits, secs))
@@ -1347,21 +1575,128 @@ class App:
             messagebox.showerror("Start with Windows", f"Couldn't change that:\n{e}")
         self.v_startup.set(startup_enabled())
 
-    def _set_alarm(self, on: bool) -> None:
+    def _set_alarm(self, on: bool, calmed: bool = False) -> None:
         s = self.settings
         if on and not self.alarming:
+            situation = self._situation() if s["situational"] and not self.alarm.muted else None
             self.events.start_episode(s["threshold"], s["sound"])
             self._alarm_started = time.monotonic()
             self._achieved(self.fun.episode_start(self._alarm_started))
+            if s["voice_persona"] == RANDOM_PERSONA:
+                self.library.persona = self._random_persona()
+            self._episode_fx = random.choice(["chipmunk", "demon", "robot", "echo"])
+            if situation:
+                self.log.info("Situation: %s", situation)
+                self._announce(f"@{situation}:{s['voice_lang']}")    # queued before the alarm starts: plays first
         elif not on and self.alarming:
             res = self.events.end_episode()
             if res:
                 fine = s["jar_fine_anger"] if s["jar_enabled"] else 0.0
                 self._achieved(self.fun.episode_end(res[0], res[1], fine))
+        was = self.alarming
         self.alarming = on
         self.alarm.active = on
         if not on:
             self._calm_since = None
+        if was and not on and calmed and not self.alarm.muted:
+            lang = s["voice_lang"]
+            for name in {"praise": [f"@calm:{lang}"], "slowclap": ["Slow clap"], "applause": ["Applause"],
+                         "praise_clap": [f"@calm:{lang}", "Slow clap"]}.get(s["calm_reaction"], []):
+                self._announce(name)
+
+    def _situation(self) -> str | None:
+        """Is there something to comment on as an anger episode starts? (night > broken streak > again)"""
+        now = time.monotonic()
+        candidates = []
+        if 0 <= datetime.now().hour < 5:
+            candidates.append("night")
+        if self.fun.streak >= 20 * 60:
+            candidates.append("streak")
+        if self.fun.episodes_today >= 1 and random.random() < 0.6:
+            candidates.append("again")
+        for g in candidates:
+            if now - self._last_situation.get(g, -1e9) >= SITUATION_COOLDOWN:
+                self._last_situation[g] = now
+                return g
+        return None
+
+    def _announce(self, name: str) -> None:
+        """Play a one-shot where the anger alarm plays."""
+        a = self.alarm
+        vmic = bool(a.to_vmic and self.engine.vmic is not None)
+        if a.to_speakers or vmic:
+            a.play_once(name, speakers=a.to_speakers, vmic=vmic)
+
+    def _preview_persona(self) -> None:
+        if not self.engine.running:
+            self.start_audio()
+        if self.settings["voice_persona"] == RANDOM_PERSONA:
+            self.library.persona = self._random_persona()
+        self.alarm.play_once("Voice: Swedish" if self.settings["voice_lang"] == "sv" else "Voice: English",
+                             speakers=True, vmic=False, intensity=random.random())
+
+    # ---------------------------------------------------------------- soundboard
+    def _set_slot(self, k: int, name: str) -> None:
+        board = list(self.settings["soundboard"])
+        if board[k] != name:
+            board[k] = name
+            self.settings["soundboard"] = board
+            self._save_soon()
+
+    def play_slot(self, k: int, preview: bool = False) -> None:
+        s = self.settings
+        name = s["soundboard"][k]
+        if not name:
+            return
+        if preview:
+            if not self.engine.running:
+                self.start_audio()
+            self.alarm.stop_all()
+            self.alarm.play_once(name, speakers=True, vmic=False)
+            return
+        vmic = bool(s["soundboard_to_vmic"] and s["vmic_enabled"] and self.engine.vmic is not None)
+        speakers = bool(s["soundboard_to_speakers"])
+        if vmic or speakers:
+            self.alarm.stop_all()
+            self.alarm.play_once(name, speakers=speakers, vmic=vmic)
+
+    def _on_hotkey(self, hid: int) -> None:   # hotkey thread
+        slot = (hid - 1) // 2
+        if slot == 0:
+            self.alarm.stop_all()
+        elif 1 <= slot <= 9:
+            self.play_slot(slot - 1)
+
+    def _sync_hotkeys(self) -> None:
+        s = self.settings
+        sig = (bool(s["soundboard_enabled"]), s["soundboard_mod"])
+        if sig == self._hotkey_sig:
+            return
+        self._hotkey_sig = sig
+        if self._hotkeys is not None:
+            self._hotkeys.stop()
+            self._hotkeys = None
+        if not sig[0]:
+            self.sb_status.configure(text="")
+            return
+        mods = hotkeys.MODIFIERS[sig[1]]
+        keys = {}
+        for slot in range(10):
+            for j, vk in enumerate(hotkeys.digit_keys(slot)):
+                keys[1 + slot * 2 + j] = (mods, vk)
+        th = hotkeys.HotkeyThread(keys, self._on_hotkey, self.log)
+        th.start()
+        th.ready.wait(2)
+        self._hotkeys = th
+        label = hotkeys.MODIFIER_LABELS[sig[1]]
+        taken = sorted({(hid - 1) // 2 for hid in th.failed if (hid - 1) % 2 == 0})   # number-row keys
+        if taken:
+            keys_txt = ", ".join(f"{label}+{k}" for k in taken)
+            self.sb_status.configure(text=f"Taken by another program: {keys_txt}", foreground=YELLOW)
+            self.log.warning("Soundboard hotkeys already in use: %s", keys_txt)
+        else:
+            self.sb_status.configure(text=f"Ready: {label}+1...9", foreground=DIM)
+        self.log.info("Soundboard hotkeys on (%s)", label)
 
     # ---------------------------------------------------------------- updates
     def _auto_check_update(self) -> None:
@@ -1508,9 +1843,11 @@ class App:
         else:
             self._update_alarm(score, s["threshold"], now)
 
-        if self._slur_flash and now - self._slur_flash[0] < 2.5:
+        if self._timeout_until > now:
+            self.sub_label.configure(text=f"Time-out: you're muted in voice chat for {math.ceil(self._timeout_until - now)} s", fg=RED)
+        elif self._slur_flash and now - self._slur_flash[0] < 2.5:
             self.sub_label.configure(text=f"Slur detected: {self._slur_flash[1]}", fg=RED)
-        elif self._slur_flash:
+        elif self._slur_flash or self.sub_label.cget("text").startswith("Time-out"):
             self._slur_flash = None
             self.sub_label.configure(text="", fg=DIM)
 
@@ -1539,11 +1876,11 @@ class App:
                 if self._calm_since is None:
                     self._calm_since = now
                 elif now - self._calm_since >= self.settings["calm_seconds"]:
-                    self._set_alarm(False)
+                    self._set_alarm(False, calmed=True)
             else:
                 self._calm_since = None
         self.alarm.intensity = max(0.0, (score - thr) / max(1.0, 100 - thr))
-        flashing = self._slur_flash is not None
+        flashing = self._slur_flash is not None or self._timeout_until > now
 
         if self.alarming:
             if self._calm_since is not None:
@@ -1576,15 +1913,44 @@ class App:
             except queue.Empty:
                 break
             if kind == "word":
-                self._achieved(self.fun.word(arg, s["jar_fine_word"] if s["jar_enabled"] else 0.0))
-        chip = bool(s["chipmunk"] and self.alarming and self.engine.vmic is not None)
-        self.engine.pitch = (1.45 + 0.4 * self.alarm.intensity) if chip else 1.0
-        self._achieved(self.fun.tick(dt, self.engine.running, self.alarming, chip))
+                alarming, word_kind = arg
+                self._achieved(self.fun.word(alarming, s["jar_fine_word"] if s["jar_enabled"] else 0.0))
+                self._punish(word_kind)
+        vm = self.engine.vmic
+        if self._timeout_until and now >= self._timeout_until:
+            self._timeout_until = 0.0
+            if vm is not None:
+                self.alarm.play_once("Unmute", speakers=True, vmic=True)
+            if self._fx_pending:
+                self._fx_mode, secs = self._fx_pending
+                self._fx_until = now + secs
+                self._fx_pending = None
+        mode, intensity = "off", 0.0
+        if now < self._fx_until:
+            mode, intensity = self._fx_mode, 0.6
+        elif self.alarming and s["anger_effect"] != "off":
+            mode = self._episode_fx if s["anger_effect"] == "random" else s["anger_effect"]
+            intensity = self.alarm.intensity
+        if vm is None:
+            mode = "off"
+        self.engine.fx_mode, self.engine.fx_intensity = mode, intensity
+        want_hold = bool(s["hold_music"] and self.alarming and vm is not None and now - self._alarm_started > 1.5)
+        if want_hold and self._hold_sink is not vm:
+            clip, _ = self.library.render("Hold music", 0.0, False)
+            vm.start_loop(clip, 0.5 * self.alarm.volume)
+            if self._hold_sink is None:
+                self.alarm.play_once(f"@hold:{s['voice_lang']}", speakers=False, vmic=True)
+            self._hold_sink = vm
+        elif not want_hold and self._hold_sink is not None:
+            self._hold_sink.stop_loop()
+            self._hold_sink = None
+        self._achieved(self.fun.tick(dt, self.engine.running, self.alarming, mode == "chipmunk"))
         if self.root.state() != "iconic":
             self.jar_label.configure(text=f"In the jar: {fun.fmt_money(self.fun.state['jar'], s['jar_currency'])}"
                                           f"   (paid so far: {fun.fmt_money(self.fun.state['jar_paid'], s['jar_currency'])})")
-            note = "" if not s["chipmunk"] else ("" if s["vmic_enabled"] else "needs the Voice chat tab set up")
-            self.chipmunk_note.configure(text=note)
+            note = "" if vm is not None else ("Voice chat isn't set up (Voice chat tab), so these do nothing yet." if not s["vmic_enabled"]
+                                              else "Voice chat is on but not working right now (check the Voice chat tab).")
+            self.pranks_note.configure(text=note)
         self._shake(now)
         self._flash(now)
 
@@ -1710,7 +2076,7 @@ class App:
                 words = APP_DIR / sd_mod.WORD_FILE
                 if words.exists():
                     z.write(words, sd_mod.WORD_FILE)
-                for name in {s["sound"], s["slur_sound"]}:
+                for name in {s["sound"], s["slur_sound"], *s["soundboard"]} - {""}:
                     f = APP_DIR / "sounds" / name
                     if not self.library.is_builtin(name) and f.is_file():
                         z.write(f, f"sounds/{name}")
@@ -1837,6 +2203,8 @@ class App:
             self.save_settings()
         if self.detector:
             self.detector.stop()
+        if self._hotkeys is not None:
+            self._hotkeys.stop()
         self.alarm.stop()
         self.engine.stop()
         self.log.info("Exiting")

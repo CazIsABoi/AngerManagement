@@ -43,6 +43,10 @@ MODELS = {
     ("en", "accurate"): "Systran/faster-whisper-small",
 }
 MODEL_MB = {"light": 145, "accurate": 465}
+# With both languages, this small multilingual model decides each phrase's language (fast: ~0.25 s).
+LANGID_REPO = "Systran/faster-whisper-base"
+REPO_MB = {"KBLab/kb-whisper-base": 145, "KBLab/kb-whisper-small": 465,
+           "Systran/faster-whisper-base": 145, "Systran/faster-whisper-small": 465}
 SPEECH_SR = 16000
 
 # Built-in lists, base64-encoded JSON so the source isn't a wall of slurs.
@@ -59,8 +63,18 @@ def models_for(languages: list[str], quality: str) -> list[tuple[str, str]]:
     return [(lang, MODELS[(lang, quality)]) for lang in languages if (lang, quality) in MODELS]
 
 
-def download_size_mb(languages: list[str], quality: str) -> int:
-    return MODEL_MB.get(quality, 145) * len(languages)
+def required_repos(languages: list[str], quality: str) -> list[str]:
+    repos = [r for _, r in models_for(languages, quality)]
+    if len(languages) > 1 and LANGID_REPO not in repos:
+        repos.append(LANGID_REPO)
+    return repos
+
+
+def download_size_mb(languages: list[str], quality: str, app_dir: Path | None = None) -> int:
+    repos = required_repos(languages, quality)
+    if app_dir is not None:
+        repos = [r for r in repos if not model_present(app_dir, r)]
+    return sum(REPO_MB.get(r, 145) for r in repos)
 
 
 def speech_deps_installed() -> bool:
@@ -159,6 +173,35 @@ class WordMatcher:
                     break
         return hits
 
+    def find_spans(self, words: list[tuple[str, float, float]]) -> list[tuple[str, float, float]]:
+        """Like find(), on Whisper's timed words: returns (hit, start_s, end_s)."""
+        toks = []
+        for text, a, b in words:
+            for t in _TOKEN.findall(text.lower()):
+                toks.append((t, a, b))
+        hits = []
+        for i, (w, a, b) in enumerate(toks):
+            cands = [(w, b), (w.replace("-", ""), b), *[(x, b) for x in w.split("-")]]
+            if i + 1 < len(toks):
+                cands.append(((w + toks[i + 1][0]).replace("-", ""), toks[i + 1][2]))
+            for c, end in cands:
+                if c and self._match(c):
+                    hits.append((c, a, end))
+                    break
+        return hits
+
+
+_SWEARS: WordMatcher | None = None
+
+
+def word_category(word: str) -> str:
+    """'swear' for words from the swear-word lists, else 'slur' (built-in slurs and your own words)."""
+    global _SWEARS
+    if _SWEARS is None:
+        lists = builtin_lists()
+        _SWEARS = WordMatcher(lists.get("swears_sv", []) + lists.get("swears_en", []))
+    return "swear" if _SWEARS._match(word.lower()) else "slur"
+
 
 # --------------------------------------------------------------------------- word pools
 POOLS = [
@@ -243,7 +286,17 @@ def build_matcher(app_dir: Path, languages: list[str], include_swears: bool, ove
 
 # --------------------------------------------------------------------------- detector
 class SlurDetector:
-    """Feed it mic blocks; it calls on_hit(word, lang) from its own thread."""
+    """Feed it mic blocks; it calls on_hit(word, lang, span) from its own thread.
+
+    Speed: while you talk, the phrase so far is transcribed every ~0.7 s ("partials"), so a word is
+    usually caught about a second after you say it instead of after the sentence ends. Each hit
+    comes with `span` = (first, last) mic sample index of the word, used to bleep it out of a
+    delayed voice-chat stream, and to report a word only once across overlapping passes.
+    """
+
+    END_SILENCE = 0.35      # pause that ends a phrase
+    MAX_PHRASE = 5.0        # longer phrases are cut (with 0.5 s overlap)
+    PARTIAL_MIN = 0.8       # start partial passes once this much speech is buffered
 
     def __init__(self, app_dir: Path, languages: list[str], quality: str, matcher: WordMatcher, on_hit, log,
                  on_text=None):
@@ -252,27 +305,35 @@ class SlurDetector:
         self.quality = quality
         self.matcher = matcher
         self.on_text = on_text      # callable(text, lang, hits, seconds) for the live transcript
-        self.on_hit = on_hit
+        self.on_hit = on_hit        # callable(word, lang, span or None)
         self.log = log
         self.status = "loading"
         self.processed = 0
         self.avg_proc = 0.0
-        self.threads = max(2, min(4, (os.cpu_count() or 4) // 4))
+        self.threads = max(2, min(8, (os.cpu_count() or 4) // 2))
         self._models: list[tuple[str, object]] = []
         self._q: queue.Queue = queue.Queue()
         self._stop = threading.Event()
+        self._busy = False
         self._resampler: Resampler | None = None
-        self._src_sr = None
+        self._src_sr = 44100.0
         # segmenter state
-        self._pre: deque[np.ndarray] = deque()
+        self._pre: deque[tuple[np.ndarray, int]] = deque()
         self._pre_len = 0
         self._buf: list[np.ndarray] = []
         self._buf_len = 0
+        self._buf_idx = 0           # mic sample index where the buffer starts
         self._silence = 0.0
         self._voiced = 0.0
-        self._last_hits: set[str] = set()
+        self._since_partial = 0.0
         self.enqueued = 0
-        self._prev_continued = False
+        # language choice with both languages on
+        self._langid = None             # model that decides each phrase's language (both languages on)
+        self._phrase_id = 0
+        self._phrase_lang: dict[int, str] = {}
+        self._last_lang: str | None = None
+        # words already reported: (word, start_idx, end_idx, time)
+        self._reported: deque[tuple[str, int, int, float]] = deque(maxlen=64)
         self._thread = threading.Thread(target=self._run, daemon=True, name="slur-detector")
 
     def start(self) -> None:
@@ -282,14 +343,23 @@ class SlurDetector:
         self._stop.set()
         self._q.put(None)
 
+    @property
+    def primary(self) -> str:
+        return "sv" if "sv" in self.languages else self.languages[0]
+
     # ---- segmenter (called from the audio worker thread)
-    def feed(self, block: np.ndarray, sr: float, level_db: float, noise_floor: float, gated: bool = False) -> None:
+    def feed(self, block: np.ndarray, sr: float, level_db: float, noise_floor: float, gated: bool = False,
+             idx: int | None = None) -> None:
         """gated=True: our own bleep/alarm is playing on the speakers. That audio is replaced by
-        silence, or Whisper would "hear" words in the beep and set off another bleep (feedback loop)."""
+        silence, or Whisper would "hear" words in the beep and set off another bleep (feedback loop).
+        idx: mic sample index of the block's first sample (for word positions)."""
         if self.status != "ready":
             return
         if self._resampler is None or self._src_sr != sr:
             self._resampler, self._src_sr = Resampler(sr, SPEECH_SR), sr
+        if idx is None:
+            idx = getattr(self, "_auto_idx", 0)
+        self._auto_idx = idx + len(block)
         x = self._resampler.process(block)
         if gated:
             x = np.zeros_like(x)
@@ -297,73 +367,109 @@ class SlurDetector:
         speaking = not gated and level_db > noise_floor + 10 and level_db > -60
 
         if not self._buf:
-            self._pre.append(x)
+            self._pre.append((x, idx))
             self._pre_len += len(x)
             while self._pre_len > 0.3 * SPEECH_SR and len(self._pre) > 1:
-                self._pre_len -= len(self._pre.popleft())
+                self._pre_len -= len(self._pre.popleft()[0])
             if speaking:
-                self._buf = list(self._pre)
+                self._buf = [a for a, _ in self._pre]
+                self._buf_idx = self._pre[0][1]
+                self._phrase_id += 1
                 self._buf_len = self._pre_len
                 self._pre.clear()
                 self._pre_len = 0
-                self._silence, self._voiced = 0.0, dur
+                self._silence, self._voiced, self._since_partial = 0.0, dur, 0.0
             return
 
         self._buf.append(x)
         self._buf_len += len(x)
+        self._since_partial += dur
         if speaking:
             self._silence = 0.0
             self._voiced += dur
         else:
             self._silence += dur
         length = self._buf_len / SPEECH_SR
-        if self._silence >= 0.5 or length >= 6.0:
+        if self._silence >= self.END_SILENCE or length >= self.MAX_PHRASE:
             audio = np.concatenate(self._buf)
-            keep_tail = length >= 6.0 and self._silence < 0.5
+            start_idx = self._buf_idx
+            keep_tail = length >= self.MAX_PHRASE and self._silence < self.END_SILENCE
             self._buf, self._buf_len = [], 0
             if keep_tail:  # cut mid-speech: carry 0.5 s over so a word on the boundary isn't lost
                 tail = audio[-int(0.5 * SPEECH_SR):]
                 self._buf, self._buf_len = [tail], len(tail)
-            if self._voiced < 0.25:
-                keep_tail = False
+                self._buf_idx = start_idx + int((len(audio) - len(tail)) * self._src_sr / SPEECH_SR)
             if self._voiced >= 0.25:
-                if self._q.qsize() >= 3:
-                    try:
-                        self._q.get_nowait()
-                        self.log.warning("Slur detector falling behind; skipped a phrase")
-                    except queue.Empty:
-                        pass
-                self._q.put((audio, keep_tail))
+                self._q.put(("final", audio, start_idx, self._phrase_id))
                 self.enqueued += 1
             self._voiced = 0.0
+            self._since_partial = 0.0
+            return
+        # Partial pass on the phrase so far, only when the recognizer is idle (never queues up).
+        hop = max(0.6, 1.3 * self.avg_proc)
+        if (self._voiced >= self.PARTIAL_MIN and self._since_partial >= hop and not self._busy and self._q.empty()):
+            self._since_partial = 0.0
+            self._q.put(("partial", np.concatenate(self._buf), self._buf_idx, self._phrase_id))
 
     # ---- transcription thread
-    def _pick_model(self, audio: np.ndarray):
-        """With both languages on, ask the multilingual (English) model which language the phrase is in
-        and transcribe it only with that language's model. Running the English model on Swedish
-        speech makes it guess English words ("jävla" -> "fucking")."""
+    def _pick_model(self, audio: np.ndarray, pid: int):
+        """Which language is this phrase in? With both languages on, a small multilingual model decides
+        once per phrase, leaning towards Swedish. (The English model on Swedish speech guesses English
+        words: "jävla" -> "fucking".)"""
         if len(self._models) == 1:
             return self._models[0]
         models = dict(self._models)
-        try:
-            _, _, probs = models["en"].detect_language(audio)
-            p = dict(probs)
-            p_sv = p.get("sv", 0) + p.get("no", 0) + p.get("nn", 0) + p.get("da", 0)
-            p_en = p.get("en", 0)
-            lang = "sv" if p_sv >= p_en else "en"
-        except Exception:
-            self.log.exception("Language detection failed")
-            lang = self.languages[0]
+        lang = self._phrase_lang.get(pid)
+        if lang is None:
+            if len(audio) < 0.6 * SPEECH_SR:     # too short to judge
+                lang = self._last_lang or self.primary
+            else:
+                try:
+                    _, _, probs = self._langid.detect_language(audio)
+                    p = dict(probs)
+                    p_sv = p.get("sv", 0) + p.get("no", 0) + p.get("nn", 0) + p.get("da", 0)
+                    p_en = p.get("en", 0)
+                    lang = "en" if (p_en > 0.6 and p_en > 2 * p_sv) else "sv"
+                except Exception:
+                    self.log.exception("Language detection failed")
+                    lang = self.primary
+                self._phrase_lang[pid] = lang
+                for old in [k for k in self._phrase_lang if k < pid - 8]:
+                    del self._phrase_lang[old]
+            self._last_lang = lang
+        if lang not in models:
+            lang = self.primary
         return lang, models[lang]
+
+    def _is_new(self, word: str, span: tuple[int, int] | None) -> bool:
+        """Skip a word already reported from an overlapping pass (partial -> final, phrase overlap)."""
+        now = time.monotonic()
+        tol = int(0.3 * self._src_sr)
+        for w, a, b, t in self._reported:
+            if w != word:
+                continue
+            if span is None or a < 0:
+                if now - t < 2.0:
+                    return False
+            elif span[0] <= b + tol and span[1] >= a - tol:
+                return False
+        self._reported.append((word, span[0] if span else -1, span[1] if span else -1, now))
+        return True
 
     def _run(self) -> None:
         try:
             from faster_whisper import WhisperModel
 
+            loaded = {}
             for lang, repo in models_for(self.languages, self.quality):
                 m = WhisperModel(repo, device="cpu", compute_type="int8", cpu_threads=self.threads,
                                  download_root=str(models_dir(self.app_dir)), local_files_only=True)
                 self._models.append((lang, m))
+                loaded[repo] = m
+            if len(self._models) > 1:
+                self._langid = loaded.get(LANGID_REPO) or WhisperModel(
+                    LANGID_REPO, device="cpu", compute_type="int8", cpu_threads=self.threads,
+                    download_root=str(models_dir(self.app_dir)), local_files_only=True)
             self.status = "ready"
             self.log.info("Slur detector ready: %s, %s, %d CPU threads",
                           "+".join(self.languages), self.quality, self.threads)
@@ -376,39 +482,46 @@ class SlurDetector:
             item = self._q.get()
             if item is None:
                 break
-            audio, continues = item
-            t0 = time.perf_counter()
-            found: list[tuple[str, str]] = []
-            lang, model = self._pick_model(audio)
-            text = ""
+            kind, audio, start_idx, pid = item
+            if kind == "partial" and not self._q.empty():
+                continue        # stale: newer audio is already waiting
+            self._busy = True
             try:
-                segs, _ = model.transcribe(audio, language=lang, beam_size=1, condition_on_previous_text=False,
-                                           without_timestamps=True, vad_filter=False)
-                # Skip segments Whisper itself thinks are noise or made up (it invents words in hums and beeps).
-                text = " ".join(s.text.strip() for s in segs if s.no_speech_prob < 0.6 and s.avg_logprob > -1.2)
-                text = re.sub(r"<\|[^|>]*\|>", "", text).strip()   # e.g. "<|nospeech|>" from kb-whisper
-            except Exception:
-                self.log.exception("Transcription failed")
-            found = [(w, lang) for w in self.matcher.find(text)]
-            dt = time.perf_counter() - t0
-            if self.on_text is not None and text.strip():
-                try:
-                    self.on_text(text.strip(), lang, [w for w, _ in found], dt)
-                except Exception:
-                    self.log.exception("on_text failed")
-            self.processed += 1
-            self.avg_proc = dt if self.processed == 1 else 0.9 * self.avg_proc + 0.1 * dt
+                self._process(kind == "final", audio, start_idx, pid)
+            finally:
+                self._busy = False
 
-            reported = set()
-            for word, lang in found:
-                # Same word from both models, or repeated by the 0.5 s overlap
-                # with the previous phrase: report once.
-                if word in reported or (self._prev_continued and word in self._last_hits):
-                    continue
-                reported.add(word)
-                try:
-                    self.on_hit(word, lang)
-                except Exception:
-                    self.log.exception("on_hit failed")
-            self._last_hits = {w for w, _ in found}
-            self._prev_continued = continues
+    def _process(self, final: bool, audio: np.ndarray, start_idx: int, pid: int = 0) -> None:
+        t0 = time.perf_counter()
+        lang, model = self._pick_model(audio, pid)
+        text, words = "", []
+        try:
+            segs, _ = model.transcribe(audio, language=lang, beam_size=1, condition_on_previous_text=False,
+                                       word_timestamps=True, vad_filter=False)
+            # Skip segments Whisper itself thinks are noise or made up (it invents words in hums and beeps).
+            kept = [s for s in segs if s.no_speech_prob < 0.6 and s.avg_logprob > -1.2]
+            text = re.sub(r"<\|[^|>]*\|>", "", " ".join(s.text.strip() for s in kept)).strip()
+            for s in kept:
+                words += [(w.word, w.start, w.end) for w in (s.words or [])]
+        except Exception:
+            self.log.exception("Transcription failed")
+        ratio = self._src_sr
+        if words:
+            found = [(h, (start_idx + int(a * ratio), start_idx + int(b * ratio))) for h, a, b in self.matcher.find_spans(words)]
+        else:
+            found = [(h, None) for h in self.matcher.find(text)]
+        dt = time.perf_counter() - t0
+        self.processed += 1
+        self.avg_proc = dt if self.processed == 1 else 0.85 * self.avg_proc + 0.15 * dt
+        if final and self.on_text is not None and text:
+            try:
+                self.on_text(text, lang, [w for w, _ in found], dt)
+            except Exception:
+                self.log.exception("on_text failed")
+        for word, span in found:
+            if not self._is_new(word, span):
+                continue
+            try:
+                self.on_hit(word, lang, span)
+            except Exception:
+                self.log.exception("on_hit failed")

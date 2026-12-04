@@ -208,6 +208,129 @@ def _fanfare(i):
     return np.concatenate(parts)
 
 
+def _clap(seed: int) -> np.ndarray:
+    r = np.random.default_rng(seed)
+    t = _t(0.09)
+    n = r.standard_normal(len(t))
+    band = _smooth(n, 6) - _smooth(n, 24)                  # rough band-pass ~1-3 kHz
+    return band * np.exp(-t / (0.010 + 0.006 * r.random())) * (0.7 + 0.3 * r.random())
+
+
+def _place(total: float, hits: list[tuple[float, np.ndarray, float]]) -> np.ndarray:
+    out = np.zeros(int(total * REF_SR))
+    for at, x, g in hits:
+        a = int(at * REF_SR)
+        b = min(len(out), a + len(x))
+        if a < len(out):
+            out[a:b] += g * x[: b - a]
+    return out
+
+
+def _room(x: np.ndarray, seconds: float = 0.25, level: float = 0.25) -> np.ndarray:
+    """Cheap room echo: convolve with decaying noise (FFT)."""
+    t = _t(seconds)
+    ir = _rng.standard_normal(len(t)) * np.exp(-t / (seconds / 4)) * level
+    ir[0] = 1.0
+    n = len(x) + len(ir)
+    y = np.fft.irfft(np.fft.rfft(x, n) * np.fft.rfft(ir, n), n)[: len(x) + len(ir) // 2]
+    return y
+
+
+def _slow_clap(i):
+    times = [0.0, 1.0, 1.95, 2.85, 3.7]
+    return _room(_place(4.0, [(at, _clap(k), 1.0) for k, at in enumerate(times)]), 0.5, 0.35)
+
+
+def _applause(i):
+    r = np.random.default_rng(11)
+    total = 3.6
+    variants = [_clap(100 + k) for k in range(12)]
+    hits = []
+    for person in range(28):
+        rate = 3.2 + 2.0 * r.random()
+        at = r.random() * 0.35
+        while at < total - 0.1:
+            env = min(1.0, at / 0.4) * min(1.0, (total - at) / 1.2)
+            hits.append((at, variants[r.integers(len(variants))], 0.35 * env))
+            at += (1 / rate) * (0.85 + 0.3 * r.random())
+    return _room(_place(total, hits), 0.4, 0.3)
+
+
+def _mute_blip(i):
+    a = _fade(_tone(880, 0.09, (1, 0.2)))
+    b = _fade(_tone(587, 0.14, (1, 0.2)))
+    return np.concatenate([a, _silence(0.03), b])
+
+
+def _unmute_blip(i):
+    a = _fade(_tone(587, 0.09, (1, 0.2)))
+    b = _fade(_tone(880, 0.14, (1, 0.2)))
+    return np.concatenate([a, _silence(0.03), b])
+
+
+def _midi(n: float) -> float:
+    return 440.0 * 2 ** ((n - 69) / 12)
+
+
+def _hold_music(i):
+    """A cheesy, seamless 8-bar bossa loop for "please hold" (~18 s)."""
+    bpm = 104
+    beat = 60 / bpm
+    bar = 4 * beat
+    total = 8 * bar
+    out = np.zeros(int(total * REF_SR))
+
+    def add(at: float, x: np.ndarray, g: float) -> None:     # wraps around: seamless loop
+        a = int(at * REF_SR) % len(out)
+        k = min(len(x), len(out) - a)
+        out[a:a + k] += g * x[:k]
+        if k < len(x):
+            out[: len(x) - k] += g * x[k:]
+
+    def rhodes(f: float, d: float) -> np.ndarray:
+        t = _t(d)
+        x = (np.sin(2 * np.pi * f * t) * np.exp(-t * 2.2) + 0.3 * np.sin(2 * np.pi * 2 * f * t) * np.exp(-t * 4)
+             + 0.12 * np.sin(2 * np.pi * 7.1 * f * t) * np.exp(-t * 18))
+        return x * _env(len(t), 0.004, 0.08)
+
+    def bass(f: float, d: float) -> np.ndarray:
+        t = _t(d)
+        return (np.sin(2 * np.pi * f * t) + 0.25 * np.sin(4 * np.pi * f * t)) * np.exp(-t * 1.8) * _env(len(t), 0.01, 0.06)
+
+    def flute(f: float, d: float) -> np.ndarray:
+        t = _t(d)
+        vib = 1 + 0.006 * np.sin(2 * np.pi * 5.2 * t) * np.clip(t / 0.25, 0, 1)
+        ph = 2 * np.pi * np.cumsum(f * vib) / REF_SR
+        breath = 0.04 * _smooth(_rng.standard_normal(len(t)), 4)
+        return (np.sin(ph) + 0.12 * np.sin(2 * ph) + breath) * _env(len(t), 0.06, 0.12)
+
+    #          root, chord tones (MIDI)
+    chords = [(48, [64, 67, 71, 74]),   # Cmaj9
+              (45, [64, 67, 72, 76]),   # Am7
+              (50, [65, 69, 72, 76]),   # Dm9
+              (43, [65, 69, 71, 74]),   # G13
+              (52, [62, 67, 71, 74]),   # Em7
+              (45, [61, 67, 69, 76]),   # A7
+              (50, [65, 69, 72, 77]),   # Dm7
+              (43, [65, 67, 71, 74])]   # G7
+    melody = [76, 74, 72, 71, 72, 74, 76, 79, 77, 76, 74, 72, 74, 71, 72, 74,
+              71, 72, 74, 76, 73, 76, 77, 76, 74, 72, 74, 77, 76, 74, 71, 67]
+    for b, (root, tones) in enumerate(chords):
+        t0 = b * bar
+        add(t0, bass(_midi(root - 12), beat * 1.4), 0.55)
+        add(t0 + 2.5 * beat, bass(_midi(root - 12 + 7), beat * 1.3), 0.45)
+        for e in (0, 3, 6):                                   # bossa comping on 8ths 1, 4, 7
+            for k, n in enumerate(tones):
+                add(t0 + e * beat / 2 + 0.006 * k, rhodes(_midi(n), beat * 1.2), 0.16)
+        for e in range(8):                                    # soft shaker
+            sh = _smooth(_rng.standard_normal(int(0.05 * REF_SR)), 2) - _smooth(_rng.standard_normal(int(0.05 * REF_SR)), 9)
+            add(t0 + e * beat / 2, sh * np.exp(-_t(0.05) * 70), 0.05 if e % 2 else 0.08)
+        for q in range(4):
+            n = melody[b * 4 + q]
+            add(t0 + q * beat + 0.02, flute(_midi(n), beat * 0.95), 0.22)
+    return out
+
+
 # name -> (generator, base gap between repeats in seconds)
 BUILTINS = {
     "Censor bleep": (_censor, 0.3),
@@ -224,16 +347,26 @@ BUILTINS = {
     "Boing": (_boing, 0.5),
     "Raspberry": (_raspberry, 0.6),
     "Slide whistle": (_slide_whistle, 0.5),
+    "Slow clap": (_slow_clap, 1.0),
+    "Applause": (_applause, 1.0),
     "Achievement": (_fanfare, 1.0),
+    "Mute": (_mute_blip, 0.5),
+    "Unmute": (_unmute_blip, 0.5),
+    "Hold music": (_hold_music, 0.0),
 }
 # Funny sounds are rendered once and pitched up as anger rises (like files), instead of re-synthesized.
-FUNNY = ["Duck quack", "Airhorn", "Sad trombone", "Bonk", "Boing", "Raspberry", "Slide whistle"]
+FUNNY = ["Duck quack", "Airhorn", "Sad trombone", "Bonk", "Boing", "Raspberry", "Slide whistle", "Slow clap", "Applause"]
 RANDOM_FUNNY = "Random funny"
-HIDDEN = {"Achievement"}
+HIDDEN = {"Achievement", "Mute", "Unmute", "Hold music"}
 FILE_GAP = 0.4
 
-# Spoken clips ship as sounds/_voice-<lang>-<group>-<n>.mp3. group a0..a3 = alarm levels (calm -> desperate),
-# r = reactions to a slur. Files starting with "_" belong to the app and aren't listed as user sounds.
+# Spoken clips ship as sounds/_voice-<character>-<lang>-<group>-<n>.mp3. Groups: a0..a3 = alarm levels
+# (calm -> desperate), rslur/rswear = reactions to a bad word, and situations: again, streak, night, calm,
+# muted, hold. Files starting with "_" belong to the app and aren't listed as user sounds.
+PERSONAS = [("std", "Standard"), ("mum", "Disappointed mum"), ("sport", "Sports commentator"),
+            ("drill", "Drill sergeant"), ("zen", "Zen guide"), ("news", "News anchor"), ("robot", "Robot")]
+PERSONA_NAMES = dict(PERSONAS)
+RANDOM_PERSONA = "random"
 VOICES = {
     "Voice: Swedish": ("sv", "a"),
     "Voice: English": ("en", "a"),
@@ -271,17 +404,35 @@ class SoundLibrary:
         self._cache: dict[str, tuple[float, np.ndarray]] = {}
         self._synth: dict[str, np.ndarray] = {}
         self._last_pick: dict[str, str] = {}
+        self.persona = "std"       # voice character for spoken clips (or "random")
 
     def file_names(self) -> list[str]:
         return sorted(p.name for p in self.folder.iterdir()
                       if p.suffix.lower() in AUDIO_EXTS and not p.name.startswith("_"))
 
-    def voice_files(self, lang: str, group: str) -> list[str]:
-        prefix = f"_voice-{lang}-{group}"
+    def voice_files(self, lang: str, group: str, persona: str | None = None) -> list[str]:
+        prefix = f"_voice-{persona or self.persona}-{lang}-{group}-"
         return sorted(p.name for p in self.folder.iterdir() if p.name.startswith(prefix) and p.suffix.lower() in AUDIO_EXTS)
 
+    def personas(self) -> list[str]:
+        """Characters whose clips are installed."""
+        return [p for p, _ in PERSONAS if self.voice_files("sv", "a0", p) or self.voice_files("en", "a0", p)]
+
+    def _voice_pick(self, lang: str, groups: list[str]) -> str | None:
+        """A clip for the first group that has one; tries the chosen character, then Standard."""
+        persona = self.persona
+        if persona == RANDOM_PERSONA:
+            have = self.personas()
+            persona = self._pick("persona", have) if have else "std"
+        for who in (persona, "std"):
+            for g in groups:
+                files = self.voice_files(lang, g, who)
+                if files:
+                    return self._pick(f"{who}-{lang}-{g}", files)
+        return None
+
     def names(self) -> list[str]:
-        voices = [n for n, (lang, g) in VOICES.items() if self.voice_files(lang, g)]
+        voices = [n for n, (lang, g) in VOICES.items() if self.voice_files(lang, "a0", "std")]
         return ([n for n in BUILTINS if n not in HIDDEN] + [RANDOM_FUNNY] + voices + self.file_names())
 
     def is_builtin(self, name: str) -> bool:
@@ -295,21 +446,22 @@ class SoundLibrary:
         self._last_pick[key] = pick
         return pick
 
-    def _voice(self, name: str, i: float) -> tuple[np.ndarray, float] | None:
+    def _voice(self, name: str, i: float, variant: str = "") -> tuple[np.ndarray, float] | None:
         lang, group = VOICES[name]
         if group == "a":
             level = min(3, int(i * 4))
-            files = []
-            for lv in [level] + [l for l in (2, 1, 3, 0) if l != level]:   # fall back to nearby levels
-                files = self.voice_files(lang, f"a{lv}")
-                if files:
-                    break
+            groups = [f"a{lv}" for lv in [level] + [l for l in (2, 1, 3, 0) if l != level]]   # nearby levels as fallback
         else:
-            files = self.voice_files(lang, group)
-        if not files:
+            groups = ["rswear", "rslur"] if variant == "swear" else ["rslur"]
+        f = self._voice_pick(lang, groups)
+        if not f:
             return None
-        clip = _trim(self._file_clip(self._pick(name, files)))
-        return clip, VOICE_GAP * (1 - 0.5 * i)
+        return _trim(self._file_clip(f)), VOICE_GAP * (1 - 0.5 * i)
+
+    def situation(self, group: str, lang: str) -> np.ndarray | None:
+        """A spoken line for a situation (again, streak, night, calm, muted, hold) in the chosen character."""
+        f = self._voice_pick(lang, [group])
+        return _trim(self._file_clip(f)).astype(np.float32) if f else None
 
     def add_file(self, src: Path) -> str:
         """Copy an audio file into the sounds folder (so it survives moves and updates)."""
@@ -333,24 +485,31 @@ class SoundLibrary:
         self._cache[name] = (mtime, clip)
         return clip
 
-    def render(self, name: str, intensity: float, escalate: bool = True) -> tuple[np.ndarray, float]:
+    def render(self, name: str, intensity: float, escalate: bool = True, variant: str = "") -> tuple[np.ndarray, float]:
         """Return (clip at REF_SR, gap before next repeat). Falls back to Beep."""
         i = max(0.0, min(1.0, intensity)) if escalate else 0.3
         if name == RANDOM_FUNNY:
             name = self._pick(RANDOM_FUNNY, FUNNY)
+        if name.startswith("@"):                      # "@group:lang" = a spoken situation line
+            group, _, lang = name[1:].partition(":")
+            try:
+                clip = self.situation(group, lang or "sv")
+            except Exception:
+                clip = None
+            return (clip if clip is not None else np.zeros(1, np.float32)), 0.3
         if name in VOICES:
             try:
-                got = self._voice(name, i)
+                got = self._voice(name, i, variant)
                 if got:
                     return got[0].astype(np.float32), got[1]
             except Exception:
                 pass
             name = "Beep"
-        if name in FUNNY:
+        if name in FUNNY or name in ("Hold music", "Achievement", "Mute", "Unmute"):
             clip = self._synth.get(name)
             if clip is None:
                 clip = self._synth[name] = normalize(BUILTINS[name][0](0)).astype(np.float32)
-            if escalate:
+            if escalate and name in FUNNY:
                 clip = resample(clip, REF_SR * (1 + 0.3 * i), REF_SR)
             return clip.astype(np.float32), BUILTINS[name][1] * (1 - 0.5 * i)
         if name not in BUILTINS:

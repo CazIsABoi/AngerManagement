@@ -23,7 +23,7 @@ sys.path.insert(0, str(ROOT))
 from version import VERSION  # noqa: E402
 
 OWN_MODULES = ["app", "anger_detector", "audio_io", "sounds", "slur_detector", "logbook", "updater", "version",
-               "fun", "word_editor"]
+               "fun", "word_editor", "hotkeys"]
 SHIP_FILES = [f"{m}.py" for m in OWN_MODULES] + ["README.md", "icon.ico"]
 
 SPEC = r'''
@@ -65,9 +65,11 @@ def main() -> None:
     subprocess.run([sys.executable, "-m", "PyInstaller", "--noconfirm", "--clean", "--log-level", "WARN",
                     "--distpath", str(BUILD / "dist"), "--workpath", str(BUILD / "work"), str(spec)], check=True)
 
-    pkg = DIST / "AngerManagement"
+    # A folder per version, so a copy you're running from (dist/AngerManagement) is never touched.
+    pkg = DIST / f"AngerManagement-v{VERSION}-windows" / "AngerManagement"
     if pkg.exists():
         shutil.rmtree(pkg)
+    pkg.parent.mkdir(parents=True, exist_ok=True)
     shutil.copytree(BUILD / "dist" / "AngerManagement", pkg)
     for name in SHIP_FILES:
         shutil.copy2(ROOT / name, pkg / name)

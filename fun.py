@@ -29,6 +29,8 @@ ACHIEVEMENTS = [
     ("big_spender", "Big spender", "Owe 100 or more to the swear jar."),
     ("paid_up", "Paid up", "Empty the swear jar."),
     ("helium", "Helium", "Spend 10 seconds as a chipmunk in voice chat."),
+    ("silenced", "Silenced", "Get a time-out in voice chat."),
+    ("serial_muter", "Serial offender", "Get 5 time-outs in one day."),
     ("zen_apprentice", "Zen apprentice", "Stay calm for 1 hour while listening."),
     ("zen_master", "Zen master", "Stay calm for 3 hours while listening."),
 ]
@@ -59,6 +61,7 @@ class FunTracker:
         self._day = date.today()
         self.words_today = 0
         self.episodes_today = 0
+        self.timeouts_today = 0
 
     # ---------------------------------------------------------------- helpers
     def unlock(self, aid: str) -> list[str]:
@@ -70,7 +73,7 @@ class FunTracker:
     def _roll_day(self) -> None:
         if date.today() != self._day:
             self._day = date.today()
-            self.words_today = self.episodes_today = 0
+            self.words_today = self.episodes_today = self.timeouts_today = 0
 
     # ---------------------------------------------------------------- events
     def listening(self, now: float) -> None:
@@ -118,6 +121,14 @@ class FunTracker:
             got += self.unlock("sailor")
         if fine > 0:
             got += self.add_to_jar(fine)
+        return got
+
+    def timeout(self) -> list[str]:
+        self._roll_day()
+        self.timeouts_today += 1
+        got = self.unlock("silenced")
+        if self.timeouts_today >= 5:
+            got += self.unlock("serial_muter")
         return got
 
     def add_to_jar(self, amount: float) -> list[str]:

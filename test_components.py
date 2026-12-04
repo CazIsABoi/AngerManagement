@@ -136,10 +136,12 @@ def test_updater(tmp: Path):
     (inst / "blocked_words.txt").write_text("mine\n")
     (inst / "sounds").mkdir()
     (inst / "sounds" / "user.mp3").write_bytes(b"user sound")
-    (inst / "sounds" / "_voice-sv-a0-1.mp3").write_bytes(b"old clip")
-    check("word_editor.py" in names and "fun.py" in names and "sounds/_voice-sv-a0-1.mp3" in names, "zip has new modules and voices")
+    (inst / "sounds" / "_voice-std-sv-a0-1.mp3").write_bytes(b"old clip")
+    check("word_editor.py" in names and "fun.py" in names and "hotkeys.py" in names
+          and "sounds/_voice-std-sv-a0-1.mp3" in names and "sounds/_voice-robot-en-muted-1.mp3" in names,
+          "zip has new modules and voices")
     old, new, changed = updater.install_zip(zpath, inst)
-    check((inst / "sounds" / "_voice-sv-a0-1.mp3").read_bytes() == (ROOT / "sounds" / "_voice-sv-a0-1.mp3").read_bytes(),
+    check((inst / "sounds" / "_voice-std-sv-a0-1.mp3").read_bytes() == (ROOT / "sounds" / "_voice-std-sv-a0-1.mp3").read_bytes(),
           "app voice clips replaced")
     check(old == "1.0.0" and new == updater.current_version(ROOT), "versions reported")
     check((inst / "app.py").read_text(encoding="utf-8") == (ROOT / "app.py").read_text(encoding="utf-8"), "code replaced")
@@ -234,7 +236,7 @@ def test_events(tmp: Path):
 def test_slur_gate():
     """Our own bleep on the speakers must not reach Whisper (it invents words in beeps -> endless bleeping)."""
     import slur_detector as sd
-    det = sd.SlurDetector(ROOT, ["sv"], "light", WordMatcher([]), lambda w, l: None, log)
+    det = sd.SlurDetector(ROOT, ["sv"], "light", WordMatcher([]), lambda *a: None, log)
     det.status = "ready"   # don't load a model; only the phrase splitter is tested
     sr = 44100
     tone = (0.5 * np.sin(2 * np.pi * 1000 * np.arange(2048) / sr)).astype(np.float32)
@@ -248,26 +250,188 @@ def test_slur_gate():
         det.feed(tone, sr, -6, -70)
     for _ in range(15):
         det.feed(quiet, sr, -90, -70)
-    check(det._q.qsize() == 1, "ungated speech-level audio is")
+    check(sum(1 for q in det._q.queue if q[0] == "final") == 1, "ungated speech-level audio is")
 
 
 def test_language_pick():
     """With both languages, each phrase goes to one model chosen by language detection."""
     import slur_detector as sd
 
-    class FakeEn:
+    class FakeLangId:
         def __init__(self, probs):
-            self.probs = probs
+            self.probs, self.calls = probs, 0
 
         def detect_language(self, audio):
+            self.calls += 1
             return "x", 1.0, self.probs
 
-    det = sd.SlurDetector(ROOT, ["sv", "en"], "light", WordMatcher([]), lambda w, l: None, log)
-    sv_model = object()
-    det._models = [("sv", sv_model), ("en", FakeEn([("no", 0.3), ("sv", 0.3), ("en", 0.4)]))]
-    check(det._pick_model(None)[0] == "sv", "Swedish (+ Norwegian look-alike) beats English")
-    det._models[1] = ("en", FakeEn([("en", 0.9), ("sv", 0.05)]))
-    check(det._pick_model(None)[0] == "en", "English speech uses the English model")
+    det = sd.SlurDetector(ROOT, ["sv", "en"], "light", WordMatcher([]), lambda *a: None, log)
+    sv_model, en_model = object(), object()
+    det._models = [("sv", sv_model), ("en", en_model)]
+    speech = np.zeros(sd.SPEECH_SR, np.float32)
+    det._langid = FakeLangId([("no", 0.3), ("sv", 0.3), ("en", 0.4)])
+    check(det._pick_model(speech, 1) == ("sv", sv_model), "Swedish (+ Norwegian look-alike) beats English")
+    det._langid = FakeLangId([("en", 0.9), ("sv", 0.05)])
+    check(det._pick_model(speech, 2) == ("en", en_model), "English speech uses the English model")
+    check(det._pick_model(speech, 2)[0] == "en" and det._langid.calls == 1, "language decided once per phrase")
+    check(det._pick_model(speech[:4000], 3)[0] == "en", "too-short audio keeps the last language")
+    det._langid = FakeLangId([("en", 0.55), ("sv", 0.3)])
+    check(det._pick_model(speech, 4)[0] == "sv", "unsure -> Swedish")
+    check(sd.LANGID_REPO in sd.required_repos(["sv", "en"], "light") and sd.required_repos(["sv"], "light") ==
+          [r for _, r in sd.models_for(["sv"], "light")], "language-id model only needed for both languages")
+
+
+def test_spans_and_partials():
+    import slur_detector as sd
+    m = WordMatcher(["neger*", "svartskalle"])
+    spans = m.find_spans([(" din", 0.0, 0.3), (" neger", 0.3, 0.8), (" svart", 1.0, 1.3), ("skalle", 1.3, 1.7)])
+    check([h for h, _, _ in spans] == ["neger", "svartskalle"], f"timed hits {spans}")
+    check(spans[0][1:] == (0.3, 0.8) and spans[1][1:] == (1.0, 1.7), "hit times (joined word spans both)")
+    check(sd.word_category("jävla") == "swear" and sd.word_category("neger") == "slur", "swear vs slur")
+
+    det = sd.SlurDetector(ROOT, ["sv"], "light", WordMatcher([]), lambda *a: None, log)
+    det.status = "ready"
+    sr = 44100
+    voice = (0.3 * np.sin(2 * np.pi * 180 * np.arange(2048) / sr)).astype(np.float32)
+    idx = 1000
+    for _ in range(25):                      # ~1.2 s of speech, no pause yet
+        det.feed(voice, sr, -12, -70, idx=idx)
+        idx += 2048
+    items = list(det._q.queue)
+    check(items and items[0][0] == "partial" and items[0][2] == 1000, "partial pass while still talking, with start index")
+    det._q.queue.clear()
+    det._busy = True                         # recogniser busy: no new partials pile up
+    for _ in range(10):
+        det.feed(voice, sr, -12, -70, idx=idx)
+        idx += 2048
+    check(det._q.qsize() == 0, "no partial while busy")
+    det._busy = False
+    for _ in range(12):
+        det.feed(np.zeros(2048, np.float32), sr, -90, -70, idx=idx)
+        idx += 2048
+    finals = [q for q in det._q.queue if q[0] == "final"]
+    check(len(finals) == 1 and finals[0][2] == 1000 and finals[0][3] == items[0][3], "final pass for the phrase, same id")
+    check(det._is_new("neger", (5000, 9000)) and not det._is_new("neger", (6000, 9500)), "same word in overlapping passes counted once")
+    check(det._is_new("neger", (60000, 64000)), "same word later counts again")
+
+
+def test_voice_fx():
+    from audio_io import FX_MODES, VoiceFX
+    sr = 48000
+    x = (0.4 * np.sin(2 * np.pi * 220 * np.arange(sr) / sr)).astype(np.float32)
+    for mode in FX_MODES:
+        fx = VoiceFX(sr)
+        y = np.concatenate([fx.process(x[k:k + 2048], mode, 0.5) for k in range(0, len(x), 2048)])
+        check(len(y) == len(x) and np.isfinite(y).all() and np.abs(y).max() < 1.5, f"effect {mode} runs")
+        diff = float(np.abs(y[sr // 2:] - x[sr // 2:]).mean())
+        check((diff < 1e-6) if mode == "off" else (diff > 0.02), f"effect {mode} {'leaves' if mode == 'off' else 'changes'} the voice")
+    fx = VoiceFX(sr)
+    for k in range(0, sr // 2, 2048):
+        fx.process(x[k:k + 2048], "robot", 0.5)
+    for k in range(0, sr // 2, 2048):
+        last = fx.process(x[k:k + 2048], "off", 0.0)
+    check(np.abs(last - x[k:k + 2048]).max() < 1e-4, "effects fade back to the normal voice")
+
+
+def test_echo_meter():
+    from audio_io import EchoMeter
+    em = EchoMeter(log, default=0.25)
+    sr = 16000
+    clip = np.concatenate([np.zeros(int(0.05 * REF_SR)), 0.5 * np.sin(2 * np.pi * 800 * np.arange(int(0.6 * REF_SR)) / REF_SR),
+                           np.zeros(int(0.2 * REF_SR)), 0.5 * np.sin(2 * np.pi * 800 * np.arange(int(0.3 * REF_SR)) / REF_SR)])
+    t0, lag, block = 100.0, 0.42, 800
+    em.played(t0, clip)
+    noise = np.random.default_rng(1).standard_normal(int(4 * sr)) * 0.002
+    mic = noise.copy()
+    a = int((t0 + lag - (t0 - 1.0)) * sr)
+    echo = 0.2 * np.interp(np.arange(int(len(clip) * sr / REF_SR)) * REF_SR / sr, np.arange(len(clip)), clip)
+    mic[a:a + len(echo)] += echo
+    for k in range(0, len(mic), block):       # mic stream starting 1 s before the clip
+        em.mic(t0 - 1.0 + (k + block) / sr, mic[k:k + block].astype(np.float32), sr)
+    check(abs(em.lag - lag) < 0.03 and em.measured, f"speaker-to-mic delay measured ({em.lag:.2f}s)")
+    em2 = EchoMeter(log, default=0.25)
+    em2.played(t0, clip)
+    for k in range(0, len(noise), block):     # headphones: nothing comes back
+        em2.mic(t0 - 1.0 + (k + block) / sr, noise[k:k + block].astype(np.float32), sr)
+    check(em2.lag == 0.25 and not em2.measured, "no echo -> keeps the default")
+
+
+def test_censor_and_mute():
+    sr = 48000
+    pt = Passthrough(sr)
+    voice = (0.5 * np.sin(2 * np.pi * 300 * np.arange(sr * 10) / sr)).astype(np.float32)
+    w = 0
+
+    def run(blocks):
+        nonlocal w
+        out = []
+        for _ in range(blocks):
+            pt.write(voice[w:w + 2048])
+            w += 2048
+            for _ in range(4):
+                out.append(pt.read(512))
+        return np.concatenate(out)
+
+    run(20)
+    pt.set_delay(1.0)
+    held = run(20)
+    check(np.abs(held[2048:]).max() < 1e-6 or np.mean(np.abs(held) < 1e-6) > 0.8, "raising the delay holds the voice back")
+    run(10)
+    check(pt.write_idx - pt.read_idx > 0.95 * sr, "voice is now ~1 s behind")
+    a, b = pt.read_idx + 9600, pt.read_idx + 19200
+    check(pt.censor(a, b), "word ahead of the delayed voice can be bleeped out")
+    check(not pt.censor(pt.read_idx - 9600, pt.read_idx - 100), "word already sent can't")
+    start = pt.read_idx
+    out = run(20)
+    seg = out[a - start:b - start]
+    f = np.fft.rfftfreq(len(seg), 1 / sr)
+    check(abs(f[np.argmax(np.abs(np.fft.rfft(seg)))] - 1000) < 20, "censored part is a 1 kHz bleep")
+    check(np.allclose(out[:a - start], voice[start:a]), "voice around it untouched")
+    pt.mute_until = time.monotonic() + 30
+    out = run(10)
+    check(np.abs(out[len(out) // 2:]).max() < 1e-6, "time-out mutes the voice")
+    pt.mute_until = 0
+    out = run(10)
+    check(np.abs(out[len(out) // 2:]).max() > 0.3, "voice comes back after the time-out")
+
+
+def test_personas(tmp: Path):
+    import sounds as snd
+    lib = SoundLibrary(ROOT / "sounds")
+    have = lib.personas()
+    check(set(have) == {p for p, _ in snd.PERSONAS}, f"all characters installed ({have})")
+    for p in have:
+        lib.persona = p
+        for lang in ("sv", "en"):
+            for g in ("a0", "a1", "a2", "a3", "rslur", "rswear", "again", "streak", "night", "calm", "muted", "hold"):
+                check(lib.voice_files(lang, g), f"{p}/{lang}/{g} clips")
+    lib.persona = "mum"
+    f = lib._voice_pick("sv", ["rswear", "rslur"])
+    check(f.startswith("_voice-mum-sv-rswear-"), f"swear reaction picks the swear lines ({f})")
+    lib.persona = snd.RANDOM_PERSONA
+    picks = {lib._voice_pick("en", ["a1"]).split("-")[1] for _ in range(20)}
+    check(len(picks) > 2, "random character varies")
+    clip, _ = lib.render("@muted:sv", 0.5)
+    check(1.0 < len(clip) / REF_SR < 8, "situation line renders")
+    empty = SoundLibrary(tmp / "nosounds2")
+    check(len(empty.render("@calm:en", 0.5)[0]) >= 1, "missing situation clips don't fail")
+    for n in ("Slow clap", "Applause", "Mute", "Unmute", "Hold music"):
+        clip, _ = lib.render(n, 0.5, escalate=True)
+        check(np.isfinite(clip).all() and 0.1 < np.abs(clip).max() <= 1.0, f"{n} renders")
+    hold, _ = lib.render("Hold music", 0.0)
+    check(15 < len(hold) / REF_SR < 25 and abs(float(hold[0]) - float(hold[-1])) < 0.1, "hold music is a seamless loop")
+    check(not {"Mute", "Unmute", "Hold music"} & set(lib.names()), "internal sounds hidden")
+
+
+def test_hotkeys():
+    import hotkeys
+    check(hotkeys.digit_keys(3) == [0x33, 0x63], "number row + numpad keys")
+    got = []
+    th = hotkeys.HotkeyThread({1: (hotkeys.MODIFIERS["ctrl+alt+shift"], 0x87)}, got.append, log)   # Ctrl+Alt+Shift+F24
+    th.start()
+    check(th.ready.wait(3), "hotkey thread starts")
+    th.stop()
+    check(not th.is_alive(), "hotkey thread stops")
 
 
 def test_alarm():
@@ -286,7 +450,9 @@ def test_alarm():
 
     class FakeEngine:
         def __init__(self):
+            from audio_io import EchoMeter
             self.sp, self.vm = FakeSink(), FakeSink()
+            self.echo = EchoMeter()
 
         def sinks(self):
             return self.sp, self.vm
@@ -306,6 +472,13 @@ def test_alarm():
     a.play_once("Censor bleep", speakers=False, vmic=True)
     time.sleep(0.2)
     check(eng.vm.plays == 1, "one-shot slur bleep goes to voice chat only")
+    a.play_once("Applause", speakers=True)
+    a.play_once("Airhorn", speakers=True)
+    time.sleep(0.15)
+    a.stop_all()
+    a.play_once("Bonk", speakers=True)
+    time.sleep(0.3)
+    check(a._shots.qsize() == 0, "soundboard stop drops queued sounds and the next one plays at once")
     a.stop()
     shutil.rmtree(tmpd, ignore_errors=True)
 
@@ -317,7 +490,7 @@ def test_fun_sounds(tmp: Path):
     for n in snd.FUNNY + [snd.RANDOM_FUNNY]:
         check(n in names, f"{n} listed")
         clip, gap = lib.render(n, 0.5)
-        check(clip.dtype == np.float32 and 0.2 < len(clip) / REF_SR < 4 and np.isfinite(clip).all()
+        check(clip.dtype == np.float32 and 0.2 < len(clip) / REF_SR < 5 and np.isfinite(clip).all()
               and 0.3 < np.abs(clip).max() <= 1.0, f"{n} renders")
     check("Achievement" not in names, "fanfare is hidden from the lists")
     lo, _ = lib.render("Duck quack", 0.0)
@@ -403,6 +576,10 @@ def test_fun():
     for _ in range(12):
         f.tick(1.0, listening=True, alarming=True, chipmunk=True)
     check("helium" in st["unlocked"], "chipmunk achievement")
+    got = f.timeout()
+    for _ in range(4):
+        got += f.timeout()
+    check(got == ["silenced", "serial_muter"], f"time-out achievements {got}")
     check(fun.fmt_money(5, "kr") == "5 kr" and fun.fmt_money(2.5, "$") == "$2.50", "money format")
 
 
@@ -412,6 +589,9 @@ def test_settings_import_check():
     check(not app._compatible("threshold", "70") and not app._compatible("escalate", 1), "wrong types refused")
     check(app._compatible("slur_languages", ["sv", "en"]) and not app._compatible("slur_languages", ["de"]), "languages checked")
     check({"device", "baseline", "fun", "vmic_device"} <= app.LOCAL_KEYS, "machine-specific settings kept on import")
+    check(app._compatible("soundboard", ["Airhorn"] + [""] * 8) and not app._compatible("soundboard", ["x"]), "soundboard checked")
+    check(app._compatible("anger_effect", "demon") and not app._compatible("anger_effect", "laser"), "effect names checked")
+    check(app._compatible("voice_persona", "random") and not app._compatible("voice_persona", "elvis"), "characters checked")
 
 
 def main():
@@ -423,7 +603,10 @@ def main():
                          ("alarm", test_alarm), ("funny sounds + voices", lambda: test_fun_sounds(tmp)),
                          ("chipmunk", test_pitch_shifter), ("word pools", lambda: test_word_pools(tmp)),
                          ("jar + achievements", test_fun), ("settings import", test_settings_import_check), ("slur gate", test_slur_gate),
-                         ("language pick", test_language_pick)]:
+                         ("language pick", test_language_pick), ("word spans + partials", test_spans_and_partials),
+                         ("voice effects", test_voice_fx), ("echo meter", test_echo_meter),
+                         ("censor + time-out", test_censor_and_mute), ("characters", lambda: test_personas(tmp)),
+                         ("hotkeys", test_hotkeys)]:
             fn()
             print(f"ok   {name}")
     finally:
