@@ -1,4 +1,4 @@
-VERSION = "1.2.0"
+VERSION = "1.2.2"
 
 # Oldest AngerManagement.exe runtime this code works with (see launcher.py RUNTIME).
 # Bump it when the code starts needing a library the current exe doesn't have.

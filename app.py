@@ -61,13 +61,14 @@ DEFAULTS = {
     "slur_swears": False,
     "slur_bleep": True,
     "slur_to_vmic": True,
-    "slur_to_speakers": False,
+    "slur_to_speakers": True,
     "slur_sound": "Censor bleep",
     "slur_triggers_alarm": False,
     "always_on_top": False,
     "geometry": "",
     "baseline": {},
     "last_update_check": 0,
+    "settings_version": 2,
 }
 
 BG, PANEL, FG, DIM = "#1e1f24", "#2a2c33", "#e8e8ea", "#9a9ca5"
@@ -250,6 +251,7 @@ class SetupWizard(tk.Toplevel):
         self.v_lang = tk.StringVar(value="both" if len(langs) > 1 else (langs[0] if langs else "sv"))
         self.v_quality = tk.StringVar(value=s["slur_quality"])
         self.v_swears = tk.BooleanVar(value=s["slur_swears"])
+        self.v_slur_spk = tk.BooleanVar(value=s["slur_to_speakers"])
         self.v_sound = tk.StringVar(value=s["sound"])
         self.v_vmic = tk.StringVar(value="yes" if s["vmic_enabled"] else "no")
         self.v_vmic_dev = tk.StringVar(value=s["vmic_device"] or guess_virtual_cable() or "")
@@ -331,6 +333,7 @@ class SetupWizard(tk.Toplevel):
         r2.pack(anchor="w", pady=(2, 8))
         for val, txt in (("light", "Light (recommended)"), ("accurate", "Accurate (uses ~3x more CPU)")):
             ttk.Radiobutton(r2, text=txt, value=val, variable=self.v_quality, command=self._update_info).pack(side="left", padx=(0, 16))
+        ttk.Checkbutton(opts, text="Bleep on my speakers when I say one", variable=self.v_slur_spk).pack(anchor="w")
         ttk.Checkbutton(opts, text="Also catch swear words", variable=self.v_swears).pack(anchor="w", pady=(0, 8))
         self.info = wrap_label(opts, "")
         self.info.pack(anchor="w")
@@ -434,6 +437,7 @@ class SetupWizard(tk.Toplevel):
             slur_languages=self._langs(),
             slur_quality=self.v_quality.get(),
             slur_swears=self.v_swears.get(),
+            slur_to_speakers=self.v_slur_spk.get(),
             sound=self.v_sound.get(),
             vmic_enabled=self.v_vmic.get() == "yes",
             vmic_device=self.v_vmic_dev.get(),
@@ -561,6 +565,9 @@ class App:
         try:
             saved = json.loads(SETTINGS_PATH.read_text(encoding="utf-8"))
             s.update({k: v for k, v in saved.items() if k in DEFAULTS})
+            if saved and saved.get("settings_version", 1) < 2:
+                s["slur_to_speakers"] = True   # 1.1/1.2 defaulted to voice-chat-only slur bleeps
+            s["settings_version"] = DEFAULTS["settings_version"]
         except Exception:
             pass
         # Saved device names may be truncated (MME) or from an older version: map to current names.
@@ -960,9 +967,10 @@ class App:
         self.events.slur(sd_mod.mask(word), lang)
         self._slur_flash = (time.monotonic(), sd_mod.mask(word))
         if s["slur_bleep"]:
-            vmic = s["slur_to_vmic"] and s["vmic_enabled"]
-            if vmic or s["slur_to_speakers"]:
-                self.alarm.play_once(s["slur_sound"], speakers=s["slur_to_speakers"], vmic=vmic)
+            vmic = bool(s["slur_to_vmic"] and s["vmic_enabled"] and self.engine.vmic is not None)
+            # If voice chat isn't set up/working, bleep locally so it's never silent.
+            speakers = bool(s["slur_to_speakers"] or not vmic)
+            self.alarm.play_once(s["slur_sound"], speakers=speakers, vmic=vmic)
         if s["slur_triggers_alarm"] and self.analyzer is not None:
             self.analyzer.boost(s["threshold"] + 15)
 

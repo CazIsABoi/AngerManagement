@@ -100,6 +100,12 @@ def test_matcher(tmp: Path):
     clean = ("Jag tycker att vi borde gå till affären. Det satt en lapp på dörren och golvet var flata plattor. "
              "I really think we should go to the store later today. Mongoliet är ett land.")
     check(m.find(clean) == [], f"no false hits on clean text (got {m.find(clean)})")
+    # Ordinary words that look like list entries (regression guard for prefix matches).
+    lookalikes = ("transaktion transport babbel babbla dagordning sambo sambon polacker damp poof lappar "
+                  "heebie-jeebies yiddish nigh tardy wiggle japp apan flata homogen mongoliet")
+    check(m.find(lookalikes) == [], f"no false hits on look-alike words (got {m.find(lookalikes)})")
+    new_sv = next(e for e in lists["slurs_sv"] if e.startswith("trans"))
+    check(m.find(f"din {new_sv}") == [new_sv.rstrip('*')], "added Swedish words are matched")
     check(mask("abcdef") == "a****f", "mask")
 
     app = tmp / "app"
