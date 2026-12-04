@@ -266,7 +266,8 @@ class EchoMeter:
             if len(self._mic_t) > 800:
                 del self._mic_t[:-600], self._mic_db[:-600]
             ready = [c for c in self._clips if c[0] + len(c[1]) * self.FRAME + 1.1 < t_end]
-            self._clips = [c for c in self._clips if c not in ready]
+            done = {id(c) for c in ready}   # by identity: comparing the tuples would compare the arrays
+            self._clips = [c for c in self._clips if id(c) not in done]
             mt, md = np.array(self._mic_t), np.array(self._mic_db)
         for t0, env in ready:
             self._analyze(t0, env, mt, md)

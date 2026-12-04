@@ -131,11 +131,83 @@ def folder_size_mb(path: Path) -> float:
     return total / 1e6
 
 
-def download_models(app_dir: Path, repos: list[str]) -> None:
-    from faster_whisper.utils import download_model
+MODEL_FILES = ("config.json", "preprocessor_config.json", "model.bin", "tokenizer.json", "vocabulary.*")
+HF = "https://huggingface.co"
+_UA = {"User-Agent": "AngerManagement"}
 
+
+def _fetch_json(url: str, timeout: float = 30) -> dict:
+    import urllib.request
+    with urllib.request.urlopen(urllib.request.Request(url, headers=_UA), timeout=timeout) as r:
+        return json.loads(r.read().decode("utf-8"))
+
+
+def _download_file(url: str, dest: Path, tries: int = 6) -> None:
+    """Stream url to dest (written as it arrives, so progress shows) and resume after a dropped connection."""
+    import urllib.error
+    import urllib.request
+    part = dest.with_name(dest.name + ".part")
+    for attempt in range(tries):
+        have = part.stat().st_size if part.exists() else 0
+        headers = dict(_UA, **({"Range": f"bytes={have}-"} if have else {}))
+        try:
+            with urllib.request.urlopen(urllib.request.Request(url, headers=headers), timeout=30) as r:
+                if have and r.status != 206:      # server ignored the resume: start over
+                    have = 0
+                with part.open("ab" if have else "wb") as f:
+                    while True:
+                        chunk = r.read(1 << 20)
+                        if not chunk:
+                            break
+                        f.write(chunk)
+            part.replace(dest)
+            return
+        except urllib.error.HTTPError as e:
+            if e.code == 416 and part.exists():   # already complete
+                part.replace(dest)
+                return
+            if attempt == tries - 1 or (e.code < 500 and e.code not in (408, 429)):
+                raise
+        except (OSError, TimeoutError):
+            if attempt == tries - 1:
+                raise
+        time.sleep(min(30, 2 * (attempt + 1)))
+
+
+def _download_repo(app_dir: Path, repo: str) -> None:
+    """Fetch the files faster-whisper needs into the usual cache layout (models--org--name/snapshots/<rev>)."""
+    import fnmatch
+    info = _fetch_json(f"{HF}/api/models/{repo}/revision/main")
+    sha = info["sha"]
+    names = [s["rfilename"] for s in info.get("siblings", [])
+             if any(fnmatch.fnmatch(s["rfilename"], pat) for pat in MODEL_FILES)]
+    if "model.bin" not in names:
+        raise RuntimeError(f"{repo} has no model.bin")
+    folder = _model_folder(app_dir, repo)
+    snap = folder / "snapshots" / sha
+    snap.mkdir(parents=True, exist_ok=True)
+    # model.bin last: it's what marks the model as present
+    for name in sorted(names, key=lambda n: n == "model.bin"):
+        dest = snap / name
+        if not dest.exists():
+            _download_file(f"{HF}/{repo}/resolve/{sha}/{name}", dest)
+    (folder / "refs").mkdir(exist_ok=True)
+    (folder / "refs" / "main").write_text(sha)
+
+
+def download_models(app_dir: Path, repos: list[str], log=None) -> None:
     for repo in repos:
-        if not model_present(app_dir, repo):
+        if model_present(app_dir, repo):
+            continue
+        try:
+            _download_repo(app_dir, repo)
+        except Exception as e:
+            # Plan B: Hugging Face's own downloader (its fast "Xet" mode writes nothing until it's done,
+            # so it's off: that way the progress shows).
+            if log:
+                log.warning("Model download of %s failed (%s), trying the Hugging Face downloader", repo, e)
+            os.environ["HF_HUB_DISABLE_XET"] = "1"
+            from faster_whisper.utils import download_model
             download_model(repo, cache_dir=str(models_dir(app_dir)))
 
 

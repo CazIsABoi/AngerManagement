@@ -112,6 +112,7 @@ DEFAULTS = {
     "replay_style": "slowmo",
     "replay_censor": True,
     "replay_intro": "voice",
+    "replay_when": "always",
     "cpu_use": "balanced",
     "replay_censor_sound": "Tone (fits the word)",
     "apology": False,
@@ -144,7 +145,10 @@ CHAOS_FREQS = [("rare", "Rarely (~20 min)"), ("some", "Sometimes (~8 min)"), ("o
 CHAOS_MEAN = {"rare": 1200, "some": 480, "often": 180}
 REPLAY_SECONDS = 4.0          # length of the instant replay (before slow motion)
 REPLAY_BUFFER = 15.0          # seconds of mic audio kept in memory for it (never saved)
-REPLAY_COOLDOWN = 60
+REPLAY_COOLDOWN = 10          # seconds between replays (so they don't pile up)
+REPLAY_WHENS = [("always", "Every time"), ("often", "Often (1 in 2)"), ("sometimes", "Sometimes (1 in 4)"),
+                ("rarely", "Rarely (1 in 10)")]
+REPLAY_CHANCE = {"always": 1.0, "often": 0.5, "sometimes": 0.25, "rarely": 0.1}
 REPLAY_TONE = "Tone (fits the word)"   # replay censor choice: a 1 kHz tone exactly over the word
 REPLAY_WORD_BEFORE, REPLAY_WORD_AFTER = 1.8, 0.9   # seconds around a bad word in its replay
 APOLOGY_COOLDOWN = 20
@@ -154,7 +158,7 @@ ENUMS = {"anger_effect": [v for v, _ in EFFECTS], "slur_effect": [v for v, _ in 
          "calm_reaction": [v for v, _ in CALM_REACTIONS], "voice_lang": ["sv", "en"],
          "voice_persona": [p for p, _ in PERSONAS] + [RANDOM_PERSONA], "soundboard_mod": list(hotkeys.MODIFIERS),
          "slur_quality": ["light", "accurate"], "replay_style": [v for v, _ in REPLAY_STYLES],
-         "replay_intro": [v for v, _ in REPLAY_INTROS], "cpu_use": [v for v, _ in CPU_USES],
+         "replay_intro": [v for v, _ in REPLAY_INTROS], "replay_when": [v for v, _ in REPLAY_WHENS], "cpu_use": [v for v, _ in CPU_USES],
          "chaos_freq": [v for v, _ in CHAOS_FREQS]}
 SITUATION_COOLDOWN = 300      # seconds before the same situational line can come again
 
@@ -986,7 +990,7 @@ class App:
 
         root.title("Anger Management")
         root.configure(bg=BG)
-        root.minsize(660, 660)
+        root.minsize(660, 680)
         if self.settings["geometry"]:
             try:
                 root.geometry(self.settings["geometry"])
@@ -1398,8 +1402,12 @@ class App:
         row.pack(fill="x", pady=(6, 0))
         V["replay_enabled"] = self._var("replay_enabled", B)
         ttk.Checkbutton(row, text="Instant replay of bad words and rage:", variable=V["replay_enabled"]).pack(side="left")
-        self._choice(row, "replay_style", REPLAY_STYLES, width=13).pack(side="left", padx=6)
-        ttk.Label(row, text="Intro:").pack(side="left", padx=(6, 0))
+        self._choice(row, "replay_when", REPLAY_WHENS, width=17).pack(side="left", padx=6)
+        row = ttk.Frame(t)
+        row.pack(fill="x", pady=(2, 0))
+        ttk.Label(row, text="Style:").pack(side="left", padx=(22, 0))
+        self._choice(row, "replay_style", REPLAY_STYLES, width=13).pack(side="left", padx=4)
+        ttk.Label(row, text="Intro:").pack(side="left", padx=(8, 0))
         self._choice(row, "replay_intro", REPLAY_INTROS, width=10).pack(side="left", padx=4)
         row = ttk.Frame(t)
         row.pack(fill="x", pady=(2, 0))
@@ -1624,7 +1632,7 @@ class App:
                     threading.Thread(target=progress, daemon=True).start()
                     self.log.info("Downloading speech models: %s", missing)
                     try:
-                        sd_mod.download_models(APP_DIR, missing)
+                        sd_mod.download_models(APP_DIR, missing, self.log)
                     finally:
                         done.set()
                 if job != self._slur_job:
@@ -1928,6 +1936,10 @@ class App:
         now = time.monotonic()
         if self.alarm.muted:
             self.log.info("Instant replay skipped (%s): sounds are muted", what)
+            return
+        when = self.settings["replay_when"]
+        if random.random() >= REPLAY_CHANCE.get(when, 1.0):
+            self.log.info("Instant replay skipped (%s): not this time (%s)", what, when)
             return
         if now - self._last_replay < REPLAY_COOLDOWN:
             self.log.info("Instant replay skipped (%s): the last one was %.0f s ago (at most one per %d s)",

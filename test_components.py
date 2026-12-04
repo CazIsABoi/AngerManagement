@@ -343,6 +343,12 @@ def test_voice_fx():
 
 def test_echo_meter():
     from audio_io import EchoMeter
+    tie = EchoMeter(log)
+    tie.played(50.0, 0.3 * np.ones(int(1.0 * REF_SR)))     # two different sounds starting in the same clock tick
+    tie.played(50.0, 0.3 * np.ones(int(1.2 * REF_SR)))
+    for k in range(80):
+        tie.mic(50.0 + k * 0.05, np.zeros(800), 16000)
+    check(not tie._clips, "two sounds starting at the same moment don't break the echo meter")
     em = EchoMeter(log, default=0.25)
     sr = 16000
     clip = np.concatenate([np.zeros(int(0.05 * REF_SR)), 0.5 * np.sin(2 * np.pi * 800 * np.arange(int(0.6 * REF_SR)) / REF_SR),
