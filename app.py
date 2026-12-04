@@ -263,7 +263,8 @@ def download_vb_cable(log) -> Path:
                          capture_output=True, text=True, timeout=60,
                          creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)).stdout.strip()
     status, _, subject = out.partition("|")
-    if status != "Valid" or not any(k in subject for k in ("Burel", "VB-Audio", "VB-AUDIO")):
+    # VB-Audio signs as "BUREL VINCENT" (the developer); compare case-insensitively.
+    if status != "Valid" or not any(k in subject.lower() for k in ("burel", "vb-audio")):
         raise RuntimeError(f"the installer's signature didn't check out ({out or 'unknown'})")
     log.info("VB-Cable setup verified: %s (%s)", exe.name, subject)
     return exe
