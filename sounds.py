@@ -355,6 +355,32 @@ BUILTINS = {
     "Hold music": (_hold_music, 0.0),
 }
 # Funny sounds are rendered once and pitched up as anger rises (like files), instead of re-synthesized.
+# Sound effects from Kenney's free packs (CC0, kenney.nl): sounds/_sfx-<slug>-<n>.ogg, a random variant each time.
+SFX = {
+    "Ding": "ding",
+    "Glass ding": "glass-ding",
+    "Bell hit": "bell",
+    "Error buzz": "error",
+    "Power up": "power-up",
+    "Power down": "power-down",
+    "Laser": "laser",
+    "Zap": "zap",
+    "Alert tones": "alert",
+    "Metal clang": "clang",
+    "Glass smash": "smash",
+    "Punch": "punch",
+    "Wood thud": "thud",
+    "Tin can": "tin",
+    "Fail jingle (8-bit)": "fail-8bit",
+    "Fail jingle (sax)": "fail-sax",
+    "Fail jingle (steel drum)": "fail-steel",
+    "Fail jingle (pizzicato)": "fail-pizzi",
+    "Win jingle (8-bit)": "win-8bit",
+    "Win jingle (sax)": "win-sax",
+}
+SFX_FUNNY = ["Metal clang", "Glass smash", "Tin can", "Wood thud", "Fail jingle (8-bit)", "Fail jingle (sax)",
+             "Fail jingle (steel drum)", "Fail jingle (pizzicato)"]
+SFX_GAP = 0.4
 FUNNY = ["Duck quack", "Airhorn", "Sad trombone", "Bonk", "Boing", "Raspberry", "Slide whistle", "Slow clap", "Applause"]
 RANDOM_FUNNY = "Random funny"
 HIDDEN = {"Achievement", "Mute", "Unmute", "Hold music"}
@@ -413,7 +439,14 @@ class SoundLibrary:
             return True
         if name.startswith("@") or name in VOICES:
             return True
-        return not (name in BUILTINS or name == RANDOM_FUNNY)
+        return not (name in BUILTINS or name == RANDOM_FUNNY or name in SFX)
+
+    def sfx_files(self, name: str) -> list[str]:
+        prefix = f"_sfx-{SFX[name]}-"
+        return sorted(p.name for p in self.folder.iterdir() if p.name.startswith(prefix) and p.suffix.lower() in AUDIO_EXTS)
+
+    def sfx_names(self) -> list[str]:
+        return [n for n in SFX if self.sfx_files(n)]
 
     def file_names(self) -> list[str]:
         return sorted(p.name for p in self.folder.iterdir()
@@ -442,10 +475,11 @@ class SoundLibrary:
 
     def names(self) -> list[str]:
         voices = [n for n, (lang, g) in VOICES.items() if self.voice_files(lang, "a0", "std")]
-        return ([n for n in BUILTINS if n not in HIDDEN] + [RANDOM_FUNNY] + voices + self.file_names())
+        return ([n for n in BUILTINS if n not in HIDDEN] + self.sfx_names() + [RANDOM_FUNNY] + voices
+                + self.file_names())
 
     def is_builtin(self, name: str) -> bool:
-        return name in BUILTINS or name == RANDOM_FUNNY or name in VOICES
+        return name in BUILTINS or name == RANDOM_FUNNY or name in VOICES or name in SFX
 
     def _pick(self, key: str, options: list[str]) -> str:
         """Random choice that avoids repeating the previous pick."""
@@ -498,7 +532,18 @@ class SoundLibrary:
         """Return (clip at REF_SR, gap before next repeat). Falls back to Beep."""
         i = max(0.0, min(1.0, intensity)) if escalate else 0.3
         if name == RANDOM_FUNNY:
-            name = self._pick(RANDOM_FUNNY, FUNNY)
+            name = self._pick(RANDOM_FUNNY, FUNNY + [n for n in SFX_FUNNY if n in SFX and self.sfx_files(n)])
+        if name in SFX:
+            files = self.sfx_files(name)
+            if files:
+                try:
+                    clip = self._file_clip(self._pick(f"sfx-{name}", files))
+                    if escalate:
+                        clip = resample(clip, REF_SR * (1 + 0.3 * i), REF_SR)
+                    return clip.astype(np.float32), SFX_GAP * (1 - 0.5 * i)
+                except Exception:
+                    pass
+            name = "Beep"
         if name.startswith("@"):                      # "@group:lang" = a spoken situation line
             group, _, lang = name[1:].partition(":")
             try:

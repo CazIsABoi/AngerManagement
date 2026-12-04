@@ -145,6 +145,8 @@ CHAOS_FREQS = [("rare", "Rarely (~20 min)"), ("some", "Sometimes (~8 min)"), ("o
 CHAOS_MEAN = {"rare": 1200, "some": 480, "often": 180}
 REPLAY_SECONDS = 4.0          # length of the instant replay (before slow motion)
 REPLAY_BUFFER = 15.0          # seconds of mic audio kept in memory for it (never saved)
+SOUND_FOLDER_MAX_MB = 15        # bigger files are probably songs: skipped by Add folder
+SOUND_FOLDER_ASK = 60          # ask first when a folder has more sounds than this
 REPLAY_COOLDOWN = 10          # seconds between replays (so they don't pile up)
 REPLAY_WHENS = [("always", "Every time"), ("often", "Often (1 in 2)"), ("sometimes", "Sometimes (1 in 4)"),
                 ("rarely", "Rarely (1 in 10)")]
@@ -210,6 +212,29 @@ def set_startup(enabled: bool) -> None:
 
 
 # --------------------------------------------------------------------------- alarm
+REPLAY_RMS_DB = -16.0   # same loudness as the voice lines
+
+
+def level_speech(audio: np.ndarray, sr: float, target_db: float = REPLAY_RMS_DB) -> np.ndarray:
+    """Bring speech to target_db average loudness (silent gaps don't count), soft-limiting the peaks so
+    it gets loud without distorting. Peak-normalizing leaves speech quiet: its loudest spike sets the level."""
+    win = max(1, int(0.03 * sr))
+    n = len(audio) // win
+    if n < 1:
+        return audio
+    frames = audio[: n * win].reshape(n, win)
+    rms = np.sqrt((frames ** 2).mean(axis=1))
+    voiced = rms[rms > 0.15 * rms.max()]
+    level = float(np.sqrt((voiced ** 2).mean())) if len(voiced) else float(rms.max())
+    if level < 1e-5:
+        return audio
+    y = audio * min(40.0, 10 ** (target_db / 20) / level)
+    knee = 0.6                                   # untouched below this, smoothly squashed above (max 0.95)
+    over = np.abs(y) > knee
+    y[over] = np.sign(y[over]) * (knee + (0.95 - knee) * np.tanh((np.abs(y[over]) - knee) / (0.95 - knee)))
+    return y
+
+
 class AlarmController(threading.Thread):
     """Plays the anger alarm (repeating, escalating) and one-shot sounds (slur bleeps, previews)."""
 
@@ -288,7 +313,13 @@ class AlarmController(threading.Thread):
                 else:
                     clip, _ = self.library.render(name, i, escalate=False, variant=variant)
                 self._skip.clear()
-                deadline = time.monotonic() + self._play(clip, sp, vm, self.library.is_speech(name))
+                dur = self._play(clip, sp, vm, self.library.is_speech(name))
+                pt = getattr(self.engine, "passthrough", None) if isinstance(name, np.ndarray) and vm else None
+                if pt is not None:
+                    # Instant replay: mute the live mic in voice chat meanwhile, so friends hear just the replay
+                    # (two voices at once also confuse Discord's noise suppression).
+                    pt.mute_until = max(pt.mute_until, time.monotonic() + dur + 0.15)
+                deadline = time.monotonic() + dur
                 while time.monotonic() < deadline and not self._stop.is_set() and not self._skip.is_set():
                     self._stop.wait(0.02)
                 continue
@@ -1233,6 +1264,7 @@ class App:
         sb.grid(row=0, column=2)
         ttk.Button(sb, text="Preview", command=lambda: self.preview_sound(self.settings["sound"])).pack(side="left")
         ttk.Button(sb, text="Add MP3...", command=self.add_sound_file).pack(side="left", padx=(6, 0))
+        ttk.Button(sb, text="Add folder...", command=self.add_sound_folder).pack(side="left", padx=(6, 0))
         ttk.Label(t, text="Volume").grid(row=1, column=0, sticky="w", pady=(8, 0))
         V["volume"] = self._var("volume", D)
         ttk.Scale(t, from_=0, to=100, variable=V["volume"]).grid(row=1, column=1, sticky="ew", padx=8, pady=(8, 0))
@@ -1784,6 +1816,52 @@ class App:
         self._refresh_sound_lists()
         self.vars["sound"].set(name)
 
+    def add_sound_folder(self) -> None:
+        """Copy every sound in a folder (and its subfolders) into the app's sounds. They stay on this PC."""
+        path = filedialog.askdirectory(title="Choose a folder with sounds (subfolders too)")
+        if not path:
+            return
+        files = sorted(f for f in Path(path).rglob("*") if f.is_file() and f.suffix.lower() in snd.AUDIO_EXTS)
+        big = [f for f in files if f.stat().st_size > SOUND_FOLDER_MAX_MB * 1e6]
+        files = [f for f in files if f not in big]
+        if not files:
+            messagebox.showinfo("Sounds", "No sounds found there (MP3, WAV, OGG or FLAC"
+                                + (f" under {SOUND_FOLDER_MAX_MB} MB" if big else "") + ").")
+            return
+        mb = sum(f.stat().st_size for f in files) / 1e6
+        if len(files) > SOUND_FOLDER_ASK and not messagebox.askyesno(
+                "Sounds", f"That folder has {len(files)} sounds ({mb:.0f} MB) counting subfolders.\n\nAdd them all?"):
+            return
+        self.show_toast(f"Adding {len(files)} sounds...", 3000)
+
+        def work():
+            added, same, bad = [], 0, []
+            for f in files:
+                try:
+                    have = self.library.folder / f.name
+                    if have.exists() and have.stat().st_size == f.stat().st_size:
+                        same += 1          # already added before
+                        continue
+                    added.append(self.library.add_file(f))
+                except Exception:
+                    bad.append(f.name)
+            self._ui_q.put(("sounds_added", (added, same, bad, len(big))))
+        threading.Thread(target=work, daemon=True, name="add-sounds").start()
+
+    def _sound_folder_done(self, added: list, same: int, bad: list, big: int) -> None:
+        self._refresh_sound_lists()
+        self.log.info("Added %d sounds from a folder (%d already there, %d unreadable, %d too big)",
+                      len(added), same, len(bad), big)
+        msg = f"Added {len(added)} sound(s)."
+        if same:
+            msg += f"\n{same} were already added."
+        if big:
+            msg += f"\n{big} skipped: bigger than {SOUND_FOLDER_MAX_MB} MB (probably songs)."
+        if bad:
+            msg += f"\n{len(bad)} couldn't be read: " + ", ".join(bad[:5]) + ("..." if len(bad) > 5 else "")
+        msg += "\n\nThey're in every sound list and on the soundboard. They stay on this PC only."
+        messagebox.showinfo("Sounds", msg)
+
     def calibrate(self) -> None:
         if not self.engine.running:
             self.start_audio()
@@ -1887,7 +1965,7 @@ class App:
         peak = float(np.abs(audio).max()) if len(audio) else 0.0
         if peak < 1e-3:
             return None, "the audio was silent"
-        audio *= 0.8 / peak
+        audio = level_speech(audio, sr)
         if span is not None and self.settings["replay_censor"]:
             pad = int(0.08 * sr)
             c0, c1 = max(0, span[0] - pad - base), min(len(audio), span[1] + pad - base)
@@ -1959,7 +2037,7 @@ class App:
         if intro == "voice":
             self.alarm.play_once(f"@replay:{self.settings['voice_lang']}", speakers=True, vmic=vm)
         elif intro == "ding":
-            self.alarm.play_once("Chime", speakers=True, vmic=vm)
+            self.alarm.play_once("Ding" if "Ding" in self.library.sfx_names() else "Chime", speakers=True, vmic=vm)
         self.alarm.play_once(clip, speakers=True, vmic=vm)
         self.log.info("Instant replay of the %s (%.1f s)", what, len(clip) / REF_SR)
         self._ch("replay")
@@ -2336,6 +2414,8 @@ class App:
                         self.log.info("Instant replay skipped (bad word): no timing for the word")
             elif kind == "ev":
                 self._ch(arg)
+            elif kind == "sounds_added":
+                self._sound_folder_done(*arg)
         vm = self.engine.vmic
         if self._timeout_until and now >= self._timeout_until:
             self._timeout_until = 0.0
