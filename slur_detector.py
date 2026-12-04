@@ -315,6 +315,7 @@ class SlurDetector:
         self._q: queue.Queue = queue.Queue()
         self._stop = threading.Event()
         self._busy = False
+        self.min_level_db = -100.0  # quieter sounds never start/continue a phrase (keyboard...)
         self._resampler: Resampler | None = None
         self._src_sr = 44100.0
         # segmenter state
@@ -364,7 +365,7 @@ class SlurDetector:
         if gated:
             x = np.zeros_like(x)
         dur = len(x) / SPEECH_SR
-        speaking = not gated and level_db > noise_floor + 10 and level_db > -60
+        speaking = not gated and level_db > noise_floor + 10 and level_db > -60 and level_db > self.min_level_db
 
         if not self._buf:
             self._pre.append((x, idx))

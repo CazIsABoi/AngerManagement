@@ -34,7 +34,7 @@ You can run the guide again any time: **App tab → Run setup guide**.
 
 | Tab | What's there |
 |---|---|
-| Detection | Microphone, anger threshold, calm-down time, ignore the mic while the alarm plays |
+| Detection | Microphone, anger threshold, calm-down time, **ignore sounds below** (keyboard, mouse, fans), ignore the mic while the alarm plays |
 | Sound | Alarm sound (beeps, funny sounds, spoken warnings or your own **MP3/WAV/OGG/FLAC**), volume, speaker device, escalation, where the alarm plays (speakers and/or voice chat) |
 | Slurs | Turn recognition on/off, language, accuracy, **Bleep slurs on/off**, where slur bleeps go (voice chat and/or speakers), bleep sound, swear words, make slurs set off the anger alarm, **Word list...**, **Live transcript...**, bleeping out the word itself (voice delay) |
 | Voice chat | Send your mic and the bleeps to a virtual cable, **Install VB-Cable** button |
@@ -42,6 +42,8 @@ You can run the guide again any time: **App tab → Run setup guide**.
 | Pranks | Voice effects in voice chat (while angry / after a slur), time-out, hold music |
 | Soundboard | 9 sounds on global hotkeys |
 | App | Always on top, start with Windows, setup guide, logs, **export/import settings**, version and updates |
+
+**Mic picks up your keyboard?** Detection tab → **Measure my keyboard...**, then type for a few seconds without talking. The app sets *Ignore sounds below* just above your typing, so clicks and clacks no longer count for anger or speech recognition. *Mic now* shows the current level and whether it's heard or ignored. If quiet talking stops being noticed, move the slider left. (It only affects what the app listens to; your voice in voice chat isn't cut. Discord's own noise suppression handles that side.)
 
 **Bleep only slurs in voice chat:** on the Sound tab, untick *Voice chat* under "Play alarm on". On the Slurs tab, tick *Bleep slurs* and *Voice chat*.
 

@@ -45,6 +45,8 @@ APP_DIR = Path(__file__).resolve().parent
 SETTINGS_PATH = APP_DIR / "settings.json"
 LOG_DIR = APP_DIR / "logs"
 CALIBRATION_SECONDS = 8
+GATE_OFF = -74.5        # minimum-loudness slider at (or below) this = off
+TYPING_SECONDS = 6
 HISTORY_SECONDS = 30
 HYSTERESIS = 8.0
 GATE_TAIL = 0.30
@@ -60,6 +62,7 @@ DEFAULTS = {
     "setup_done": False,
     "threshold": 65.0,
     "calm_seconds": 2.0,
+    "min_level_db": -75.0,
     "device": DEFAULT_DEVICE,
     "speaker_device": DEFAULT_DEVICE,
     "sound": "Beep",
@@ -817,6 +820,9 @@ class App:
         self._hotkeys: hotkeys.HotkeyThread | None = None
         self._hotkey_sig = None
         self.soundboard_status = ""
+        self._gate_db = -100.0            # effective minimum loudness (read by the audio thread)
+        self._typing: list[float] | None = None   # levels collected while measuring the keyboard
+        self._typing_end = 0.0
 
         self.analyzer: AngerAnalyzer | None = None
         self.detector: sd_mod.SlurDetector | None = None
@@ -949,6 +955,7 @@ class App:
         a.gate = s["gate"]
         a.to_speakers = s["anger_to_speakers"]
         a.to_vmic = s["anger_to_vmic"] and s["vmic_enabled"]
+        self._gate_db = s["min_level_db"] if s["min_level_db"] > GATE_OFF else -100.0
         if not self.alarming or s["voice_persona"] != RANDOM_PERSONA:
             self.library.persona = s["voice_persona"] if s["voice_persona"] != RANDOM_PERSONA else self._random_persona()
         pt = self.engine.passthrough
@@ -1047,9 +1054,20 @@ class App:
         ttk.Scale(t, from_=0.5, to=6, variable=V["calm_seconds"]).grid(row=2, column=1, sticky="ew", padx=8, pady=(6, 0))
         self.calm_label = ttk.Label(t, width=5)
         self.calm_label.grid(row=2, column=2, pady=(6, 0))
+        ttk.Label(t, text="Ignore sounds below").grid(row=3, column=0, sticky="w", pady=(6, 0))
+        V["min_level_db"] = self._var("min_level_db", D)
+        ttk.Scale(t, from_=-75, to=-15, variable=V["min_level_db"]).grid(row=3, column=1, sticky="ew", padx=8, pady=(6, 0))
+        self.gate_label = ttk.Label(t, width=7)
+        self.gate_label.grid(row=3, column=2, pady=(6, 0))
+        row = ttk.Frame(t)
+        row.grid(row=4, column=0, columnspan=3, sticky="w", pady=(4, 0))
+        self.typing_btn = ttk.Button(row, text="Measure my keyboard...", command=self.measure_typing)
+        self.typing_btn.pack(side="left")
+        self.level_now = tk.Label(row, bg=BG, fg=DIM, font=("Segoe UI", 9))
+        self.level_now.pack(side="left", padx=10)
         V["gate"] = self._var("gate", B)
         ttk.Checkbutton(t, text="Ignore the mic while the alarm plays on speakers (stops it hearing itself; turn off if you use headphones)",
-                        variable=V["gate"]).grid(row=3, column=0, columnspan=3, sticky="w", pady=(8, 0))
+                        variable=V["gate"]).grid(row=5, column=0, columnspan=3, sticky="w", pady=(8, 0))
 
         # Sound tab
         t = ttk.Frame(nb, padding=12)
@@ -1365,9 +1383,13 @@ class App:
             return
         self.engine.echo.mic(t, block, self.engine.sr)
         hold = (t - 0.05) < self.alarm.gate_until
+        a.min_level_db = self._gate_db
         r = a.process(block, t, hold=hold)
+        if self._typing is not None and not hold:
+            self._typing.append(r.level_db)
         det = self.detector
         if det is not None:
+            det.min_level_db = self._gate_db
             det.feed(block, self.engine.sr, r.level_db, r.noise_floor_db, gated=hold, idx=idx)
         with self._lock:
             self._latest = (r, hold)
@@ -1565,6 +1587,40 @@ class App:
             self.sub_label.configure(text=msg)
         else:
             messagebox.showwarning("Calibration", msg)
+
+    def measure_typing(self) -> None:
+        """Listen while the user types, then set the minimum loudness just above the keyboard."""
+        if not self.engine.running:
+            self.start_audio()
+            if not self.engine.running:
+                return
+        if not messagebox.askokcancel("Measure my keyboard", f"After you click OK, type normally (and click your mouse) for "
+                                      f"{TYPING_SECONDS} seconds without talking.\n\nThe app then ignores sounds that quiet."):
+            return
+        self._set_alarm(False)
+        self._typing = []
+        self._typing_end = time.monotonic() + TYPING_SECONDS
+        self.typing_btn.state(["disabled"])
+
+    def _finish_typing(self) -> None:
+        levels = np.array(self._typing or [])
+        self._typing = None
+        self.typing_btn.state(["!disabled"])
+        if len(levels) < 20:
+            messagebox.showwarning("Measure my keyboard", "Didn't get enough audio from the microphone. Try again.")
+            return
+        keys = float(np.percentile(levels, 97)) + 3.0
+        voice = self.baseline.loud_mean if self.baseline.calibrated else None
+        note = ""
+        if voice is not None and keys > voice - 6:
+            keys = voice - 6
+            note = ("\n\nYour keyboard is almost as loud as your calm voice, so the setting is capped just below your voice. "
+                    "Some loud key presses may still get through. A mic closer to your mouth (or further from the keyboard) helps.")
+        keys = round(max(-74.0, min(-15.0, keys)))
+        self.vars["min_level_db"].set(float(keys))
+        self.log.info("Keyboard measured: ignoring sounds below %d dB", keys)
+        messagebox.showinfo("Measure my keyboard", f"Sounds quieter than {keys} dB are now ignored.{note}\n\n"
+                            "Check that the app still reacts when you talk quietly. If it doesn't, move the slider left.")
 
     def _toggle_startup(self) -> None:
         try:
@@ -1803,6 +1859,9 @@ class App:
         self.thr_label.configure(text=f"{s['threshold']:.0f}")
         self.calm_label.configure(text=f"{s['calm_seconds']:.1f}s")
         self.vol_label.configure(text=f"{s['volume']:.0f}%")
+        self.gate_label.configure(text="Off" if s["min_level_db"] <= GATE_OFF else f"{s['min_level_db']:.0f} dB")
+        if self._typing is not None and now >= self._typing_end:
+            self._finish_typing()
         self.slur_status_label.configure(text=f"Status: {self.slur_status}")
 
         self._fun_tick(now)
@@ -1840,7 +1899,7 @@ class App:
             self.sub_label.configure(text="Read something aloud in your normal, relaxed voice.")
             if left <= 0:
                 self._finish_calibration()
-        else:
+        elif self._typing is None:     # no alarm while measuring the keyboard
             self._update_alarm(score, s["threshold"], now)
 
         if self._timeout_until > now:
@@ -1853,6 +1912,12 @@ class App:
 
         if visible:
             self._draw(score, s["threshold"])
+            if self._typing is not None:
+                self.level_now.configure(text=f"Measuring... {max(0, math.ceil(self._typing_end - now))}  (type now, don't talk)", fg=YELLOW)
+            elif r.level_db <= self._gate_db:
+                self.level_now.configure(text=f"Mic now: {r.level_db:.0f} dB - ignored", fg=DIM)
+            else:
+                self.level_now.configure(text=f"Mic now: {r.level_db:.0f} dB - heard", fg=GREEN)
             z = r.z or {}
             pitch = f"{r.pitch_hz:4.0f}Hz" if r.pitch_hz else "  -   "
             self.details.configure(text=(f"level {r.level_db:6.1f}dB  pitch {pitch}  loud {z.get('loud', 0):+.1f}  "

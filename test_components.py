@@ -423,6 +423,35 @@ def test_personas(tmp: Path):
     check(not {"Mute", "Unmute", "Hold music"} & set(lib.names()), "internal sounds hidden")
 
 
+def test_min_level():
+    """Quiet sounds (keyboard) below the minimum loudness are ignored by both detectors."""
+    import slur_detector as sd
+    from anger_detector import AngerAnalyzer
+    sr = 44100
+    t = np.arange(2048) / sr
+    tone = (0.02 * np.sin(2 * np.pi * 180 * t) + 0.01 * np.sin(2 * np.pi * 360 * t)).astype(np.float32)   # ~-37 dB voice-like
+    a = AngerAnalyzer(sr)
+    for k in range(40):
+        a.process(np.zeros(2048, np.float32) + 1e-5, k * 0.046)
+    check(a.extract(tone, 2.0).voiced, "quiet pitched sound counts normally")
+    a.min_level_db = -30
+    check(not a.extract(tone, 2.1).voiced, "...but not below the minimum loudness")
+    det = sd.SlurDetector(ROOT, ["sv"], "light", WordMatcher([]), lambda *x: None, log)
+    det.status = "ready"
+    det.min_level_db = -30
+    for _ in range(30):
+        det.feed(tone, sr, -37, -70)
+    for _ in range(15):
+        det.feed(np.zeros(2048, np.float32), sr, -90, -70)
+    check(det._q.qsize() == 0, "speech recognition ignores sounds below the minimum loudness")
+    det.min_level_db = -100
+    for _ in range(30):
+        det.feed(tone, sr, -37, -70)
+    for _ in range(15):
+        det.feed(np.zeros(2048, np.float32), sr, -90, -70)
+    check(any(q[0] == "final" for q in det._q.queue), "and hears them with the setting off")
+
+
 def test_hotkeys():
     import hotkeys
     check(hotkeys.digit_keys(3) == [0x33, 0x63], "number row + numpad keys")
@@ -606,7 +635,7 @@ def main():
                          ("language pick", test_language_pick), ("word spans + partials", test_spans_and_partials),
                          ("voice effects", test_voice_fx), ("echo meter", test_echo_meter),
                          ("censor + time-out", test_censor_and_mute), ("characters", lambda: test_personas(tmp)),
-                         ("hotkeys", test_hotkeys)]:
+                         ("hotkeys", test_hotkeys), ("minimum loudness", test_min_level)]:
             fn()
             print(f"ok   {name}")
     finally:

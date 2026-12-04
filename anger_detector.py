@@ -82,6 +82,7 @@ class AngerAnalyzer:
         self.baseline = baseline or Baseline()
 
         self.noise_floor = -60.0
+        self.min_level_db = -100.0    # sounds quieter than this are ignored (keyboard, fans...)
         self.score = 0.0
         self._last_t: float | None = None
         self._recent_pitch: deque[tuple[float, float]] = deque()  # (t, semitones)
@@ -158,7 +159,7 @@ class AngerAnalyzer:
             self.noise_floor = min(self.noise_floor + 0.5 * dt, -20.0)
 
         pitch, clarity = (None, 0.0)
-        loud_enough = db > self.noise_floor + 9.0 and db > -70.0
+        loud_enough = db > self.noise_floor + 9.0 and db > -70.0 and db > self.min_level_db
         if loud_enough:
             pitch, clarity = self._pitch(x)
         voiced = loud_enough and pitch is not None and clarity >= 0.45
