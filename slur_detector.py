@@ -191,6 +191,15 @@ class WordMatcher:
         return hits
 
 
+# English swear words that are everyday words in Swedish ("sluta" = stop, "slutet" = the end,
+# "prick" = dot, "fart" = speed). Ignored when the sentence is Swedish.
+SV_FALSE_FRIENDS = ("slut", "prick", "fart")
+
+
+def false_friend(word: str, lang: str) -> bool:
+    return lang == "sv" and word.lower().startswith(SV_FALSE_FRIENDS)
+
+
 _SWEARS: WordMatcher | None = None
 
 
@@ -511,6 +520,7 @@ class SlurDetector:
             found = [(h, (start_idx + int(a * ratio), start_idx + int(b * ratio))) for h, a, b in self.matcher.find_spans(words)]
         else:
             found = [(h, None) for h in self.matcher.find(text)]
+        found = [(h, sp) for h, sp in found if not false_friend(h, lang)]
         dt = time.perf_counter() - t0
         self.processed += 1
         self.avg_proc = dt if self.processed == 1 else 0.85 * self.avg_proc + 0.15 * dt

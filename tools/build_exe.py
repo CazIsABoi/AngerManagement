@@ -23,7 +23,7 @@ sys.path.insert(0, str(ROOT))
 from version import VERSION  # noqa: E402
 
 OWN_MODULES = ["app", "anger_detector", "audio_io", "sounds", "slur_detector", "logbook", "updater", "version",
-               "fun", "word_editor", "hotkeys"]
+               "fun", "word_editor", "hotkeys", "challenges", "overlay", "wrapped"]
 SHIP_FILES = [f"{m}.py" for m in OWN_MODULES] + ["README.md", "icon.ico"]
 
 SPEC = r'''

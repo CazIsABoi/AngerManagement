@@ -5,9 +5,9 @@ A small Windows app that listens to your microphone and **beeps at you when you 
 Optional extras:
 - **Slur recognition** in Swedish and/or English, with a bleep when you use one.
 - **Voice chat bleeps**: people in Discord or Teams hear the alarm or the slur bleeps through a virtual cable.
-- **Fun stuff**: funny sounds, spoken warnings by 7 voice characters, voice effects and time-outs in voice chat, hold music, a soundboard, a swear jar, calm streaks and achievements.
+- **Fun stuff**: funny sounds, spoken warnings by 7 voice characters, voice effects, time-outs, instant replays and auto-apologies in voice chat, hold music, chaos mode, a soundboard, a game overlay, daily challenges, rage bingo, Rage Wrapped, a swear jar and achievements.
 
-Everything runs on your own computer. Audio is never recorded, saved or uploaded.
+Everything runs on your own computer. Audio is never saved or uploaded. (Only with *Instant replay* on does the app keep the last 15 seconds in memory, to play them back.)
 
 ## Install / run
 
@@ -38,8 +38,8 @@ You can run the guide again any time: **App tab → Run setup guide**.
 | Sound | Alarm sound (beeps, funny sounds, spoken warnings or your own **MP3/WAV/OGG/FLAC**), volume, speaker device, escalation, where the alarm plays (speakers and/or voice chat) |
 | Slurs | Turn recognition on/off, language, accuracy, **Bleep slurs on/off**, where slur bleeps go (voice chat and/or speakers), bleep sound, swear words, make slurs set off the anger alarm, **Word list...**, **Live transcript...**, bleeping out the word itself (voice delay) |
 | Voice chat | Send your mic and the bleeps to a virtual cable, **Install VB-Cable** button |
-| Fun | Voice character and language, situation comments, what happens when you calm down, shaking/flashing window, swear jar, achievement fanfare |
-| Pranks | Voice effects in voice chat (while angry / after a slur), time-out, hold music |
+| Fun | Voice character and language, situation comments, what happens when you calm down, shaking/flashing window, swear jar, achievement fanfare, game overlay |
+| Pranks | Voice effects in voice chat (while angry / after a slur), time-out, hold music, instant replay, auto-apology, chaos mode |
 | Soundboard | 9 sounds on global hotkeys |
 | App | Always on top, start with Windows, setup guide, logs, **export/import settings**, version and updates |
 
@@ -61,6 +61,7 @@ You can run the guide again any time: **App tab → Run setup guide**.
   - Light: about 145 MB per language.
   - Accurate: about 465 MB per language.
   - Both languages with Accurate also need the 145 MB language-check model.
+- **Swedish false friends:** in Swedish sentences, English swear words that are normal Swedish words are ignored ("sluta", "slutet", "prick", "fart").
 - **Privacy:** sentences are checked against the word list and thrown away. They're never saved. The **Live transcript** window (Slurs tab) shows them while it's open, from memory only. The log records the caught word, and History shows it masked (`n****r`) unless you tick **Show words**.
 - **No feedback loop:** while a bleep or the alarm plays on your speakers, the speech recognition ignores the mic. Otherwise it could "hear" a word in the beep and bleep again forever. The app measures how long its own sound takes to come back into the mic (speaker delay plus room echo) and ignores the mic for that long after each sound. This uses the *Ignore the mic while the alarm plays* option on the Detection tab. If you turn that off, use headphones.
 - **Timing:** normally the bleep comes right *after* the word (with *Light*, usually within a second). Recognition starts while you're still talking, so long sentences don't hold it up.
@@ -82,7 +83,11 @@ You can run the guide again any time: **App tab → Run setup guide**.
 - **When you calm down** (Fun tab): praise, a slow clap, applause, or praise + slow clap.
 - **Shake and flash:** the window shakes and flashes red while the alarm is going. Turn them off on the Fun tab if they bother you.
 - **Swear jar:** set a fine per bad word (and optionally per anger episode) and a currency. The main window shows what you owe. Click *I paid up* once you've paid. The History window shows each day's fine.
-- **Calm streak and achievements:** the main window shows how long you've stayed calm. 17 achievements (Rage quit, Meltdown, Potty mouth, Silenced, Zen master...) pop up with a fanfare. See them with the **Achievements** button.
+- **Calm streak and achievements:** the main window shows how long you've stayed calm. 21 achievements (Rage quit, Meltdown, Potty mouth, Silenced, Bingo!, Zen master...) pop up with a fanfare. See them with the **Achievements** button.
+- **Daily challenges** (**Challenges** button): 3 new ones every day, the same for everyone, like "Stay calm for 30 minutes in a row" or "Calm down within 10 seconds, 3 times". They track themselves. Each one you finish takes one word fine off the swear jar.
+- **Rage bingo** (same window): a weekly card whose squares fill themselves in as things happen ("Rage between midnight and 5", "Get a time-out", "Become a demon"...). It only uses squares your settings make possible. Get a row, column or diagonal for *Bingo!*, the whole card for *Full house*. A new card comes every Monday, or click *New card*.
+- **Rage Wrapped** (History window → *Rage Wrapped...*): a colourful report for this week, month, year or all time. It covers your angriest day and hour, longest meltdown, loudest moment, top bad words (masked unless *Show words* is ticked), the swear jar and the achievements you unlocked. It opens in your browser as a page you can screenshot and share, and it's made on your computer.
+- **Game overlay** (Fun tab): a small see-through rage meter that stays on top of games. It shows your score, status, bad words today, the jar and your calm streak, and flashes red with the alarm. Drag it where you want it, then tick *Lock* so clicks go through to the game (right-click it for a menu while unlocked). It works over windowed and borderless games, not exclusive fullscreen. In OBS, add it with *Window Capture*.
 
 ### Pranks (voice chat only)
 
@@ -91,6 +96,9 @@ These change what people in voice chat hear, so they need the virtual cable set 
 - **Voice effects:** Chipmunk, Demon, Robot, Echo or Random. One for while you're angry (chipmunk gets squeakier the angrier you are), and one for a few seconds after a slur.
 - **Time-out:** after a slur (optionally swear words too) you're muted in voice chat for 3-15 s. Everyone hears an announcement by your character, and a blip when you're back. The main window counts down. A slur effect starts after the time-out ends.
 - **Hold music:** while the alarm is going, voice chat gets "please hold while they calm down" and cheesy bossa nova until you've calmed down.
+- **Instant replay:** when you calm down after an episode, your character announces a replay and plays your loudest 4 seconds back in slow motion, as a chipmunk, at normal speed, or a random one. At most once every 2 minutes. The audio only lives in memory.
+- **Auto-apology:** after a slur, your character apologises on your behalf ("The newsroom distances itself from that statement."), at most every 20 seconds. Works without voice chat too (then only you hear it).
+- **Chaos mode:** a random harmless prank every so often (rarely / sometimes / often): a surprise funny sound, 8 seconds of a voice effect, a fake time-out ("...just kidding!"), a burst of hold music, a random "calm down", applause or a fake achievement fanfare. A note in the main window tells you what just happened. It pauses while you're angry or in a time-out.
 
 ### Soundboard
 
@@ -170,6 +178,9 @@ These combine into a 0–100 score that rises fast and falls slowly. Beeping sta
 | `word_editor.py` | The Word list window |
 | `fun.py` | Swear jar, calm streaks and achievements |
 | `hotkeys.py` | Global hotkeys for the soundboard |
+| `challenges.py` | Daily challenges and rage bingo |
+| `overlay.py` | The game overlay |
+| `wrapped.py` | The Rage Wrapped report |
 | `sounds/_voice-<character>-<language>-<group>-<n>.mp3` | Spoken clips (the app's own; your sounds go next to them) |
 | `logbook.py` | App log and events CSV |
 | `updater.py` | Installing update zips and GitHub updates |

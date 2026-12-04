@@ -33,9 +33,13 @@ import numpy as np
 from anger_detector import AngerAnalyzer, Baseline, Reading
 from audio_io import DEFAULT_DEVICE, AudioEngine, find_device, guess_virtual_cable, list_devices
 from logbook import EventLog, fmt_duration, setup_logging
-from sounds import PERSONAS, RANDOM_PERSONA, REF_SR, SoundLibrary
+import sounds as snd
+from sounds import PERSONAS, RANDOM_PERSONA, REF_SR, SoundLibrary, resample
+import challenges as ch_mod
 import fun
 import hotkeys
+import overlay as ov_mod
+import wrapped
 import slur_detector as sd_mod
 import updater
 from word_editor import WordListWindow
@@ -56,7 +60,7 @@ FLASH_RED = "#5a1a1e"
 GOLD = "#e0b341"
 # Settings that belong to this computer or person and are never replaced by an imported settings file.
 LOCAL_KEYS = {"device", "speaker_device", "vmic_device", "vmic_enabled", "geometry", "setup_done",
-              "last_update_check", "settings_version", "baseline", "fun"}
+              "last_update_check", "settings_version", "baseline", "fun", "overlay_pos"}
 
 DEFAULTS = {
     "setup_done": False,
@@ -104,6 +108,14 @@ DEFAULTS = {
     "soundboard": [""] * 9,
     "soundboard_to_vmic": True,
     "soundboard_to_speakers": True,
+    "replay_enabled": False,
+    "replay_style": "slowmo",
+    "apology": False,
+    "chaos_enabled": False,
+    "chaos_freq": "some",
+    "overlay_enabled": False,
+    "overlay_locked": False,
+    "overlay_pos": "",
     "shake_window": True,
     "flash_window": True,
     "jar_enabled": True,
@@ -121,12 +133,20 @@ CALM_REACTIONS = [("off", "Nothing"), ("praise", "Praise"), ("slowclap", "Slow c
                   ("praise_clap", "Praise + slow clap")]
 CENSOR_DELAYS = [(0.0, "Off"), (1.0, "1 s"), (1.5, "1.5 s"), (2.0, "2 s"), (3.0, "3 s")]
 TIMEOUTS = [(3.0, "3 s"), (5.0, "5 s"), (6.0, "6 s"), (8.0, "8 s"), (10.0, "10 s"), (15.0, "15 s")]
+REPLAY_STYLES = [("slowmo", "Slow motion"), ("chipmunk", "Chipmunk"), ("normal", "Normal speed"), ("random", "Random")]
+CHAOS_FREQS = [("rare", "Rarely (~20 min)"), ("some", "Sometimes (~8 min)"), ("often", "Often (~3 min)")]
+CHAOS_MEAN = {"rare": 1200, "some": 480, "often": 180}
+REPLAY_SECONDS = 4.0          # length of the instant replay (before slow motion)
+REPLAY_BUFFER = 15.0          # seconds of mic audio kept in memory for it (never saved)
+REPLAY_COOLDOWN = 120
+APOLOGY_COOLDOWN = 20
 EFFECT_SECONDS = [(3.0, "3 s"), (5.0, "5 s"), (8.0, "8 s"), (10.0, "10 s"), (15.0, "15 s")]
 # Settings that must be one of a few values (checked when loading or importing).
 ENUMS = {"anger_effect": [v for v, _ in EFFECTS], "slur_effect": [v for v, _ in EFFECTS],
          "calm_reaction": [v for v, _ in CALM_REACTIONS], "voice_lang": ["sv", "en"],
          "voice_persona": [p for p, _ in PERSONAS] + [RANDOM_PERSONA], "soundboard_mod": list(hotkeys.MODIFIERS),
-         "slur_quality": ["light", "accurate"]}
+         "slur_quality": ["light", "accurate"], "replay_style": [v for v, _ in REPLAY_STYLES],
+         "chaos_freq": [v for v, _ in CHAOS_FREQS]}
 SITUATION_COOLDOWN = 300      # seconds before the same situational line can come again
 
 BG, PANEL, FG, DIM = "#1e1f24", "#2a2c33", "#e8e8ea", "#9a9ca5"
@@ -197,7 +217,7 @@ class AlarmController(threading.Thread):
         self._stop = threading.Event()
         self._skip = threading.Event()      # cut the current one-shot short (soundboard)
 
-    def play_once(self, name: str, speakers: bool = True, vmic: bool = False, intensity: float = 0.5,
+    def play_once(self, name, speakers: bool = True, vmic: bool = False, intensity: float = 0.5,
                   variant: str = "") -> None:
         self._shots.put((name, speakers, vmic, intensity, variant))
 
@@ -239,7 +259,10 @@ class AlarmController(threading.Thread):
         while not self._stop.is_set():
             try:
                 name, sp, vm, i, variant = self._shots.get_nowait()
-                clip, _ = self.library.render(name, i, escalate=False, variant=variant)
+                if isinstance(name, np.ndarray):
+                    clip = name                     # a ready clip (instant replay)
+                else:
+                    clip, _ = self.library.render(name, i, escalate=False, variant=variant)
                 self._skip.clear()
                 deadline = time.monotonic() + self._play(clip, sp, vm)
                 while time.monotonic() < deadline and not self._stop.is_set() and not self._skip.is_set():
@@ -648,6 +671,9 @@ class HistoryWindow(tk.Toplevel):
         ttk.Checkbutton(bar, text="Show words", variable=self.v_show, command=self._fill).pack(side="left", padx=(0, 10))
         ttk.Button(bar, text="Open logs folder", command=lambda: open_path(LOG_DIR)).pack(side="left")
         ttk.Button(bar, text="Achievements", command=lambda: AchievementsWindow(app)).pack(side="left", padx=6)
+        wb = ttk.Button(bar, text="Rage Wrapped...")
+        wb.configure(command=lambda: app.wrapped_menu(wb, self.v_show.get()))
+        wb.pack(side="left")
         ttk.Button(bar, text="Close", command=self.destroy).pack(side="right")
 
     def _fill(self) -> None:
@@ -784,6 +810,89 @@ class AchievementsWindow(tk.Toplevel):
         ttk.Button(f, text="Close", command=self.destroy).pack(anchor="e", pady=(8, 0))
 
 
+class ChallengesWindow(tk.Toplevel):
+    """Today's challenges and this week's rage bingo card."""
+
+    def __init__(self, app: "App"):
+        super().__init__(app.root)
+        self.app = app
+        self.title("Anger Management - Challenges")
+        self.configure(bg=BG)
+        self.geometry("640x600")
+        f = ttk.Frame(self, padding=14)
+        f.pack(fill="both", expand=True)
+        ttk.Label(f, text="Today's challenges", style="Head.TLabel").pack(anchor="w")
+        ttk.Label(f, style="Dim.TLabel", text="New ones every day. Each one you finish takes one fine off the swear jar."
+                  ).pack(anchor="w", pady=(0, 6))
+        self.rows = []
+        for _ in range(ch_mod.DAILY):
+            r = ttk.Frame(f)
+            r.pack(fill="x", pady=3)
+            name = ttk.Label(r, width=52)
+            name.pack(side="left")
+            bar = ttk.Progressbar(r, length=120, maximum=1.0)
+            bar.pack(side="left", padx=8)
+            txt = ttk.Label(r, width=12, style="Dim.TLabel")
+            txt.pack(side="left")
+            self.rows.append((name, bar, txt))
+        head = ttk.Frame(f)
+        head.pack(fill="x", pady=(16, 4))
+        self.bingo_title = ttk.Label(head, style="Head.TLabel")
+        self.bingo_title.pack(side="left")
+        ttk.Button(head, text="New card", command=self._new_card).pack(side="right")
+        ttk.Label(f, style="Dim.TLabel", text="Squares fill themselves in as things happen. Get a whole row, column or "
+                  "diagonal. A new card comes every Monday.").pack(anchor="w")
+        self.grid_frame = tk.Frame(f, bg=BG)
+        self.grid_frame.pack(fill="both", expand=True, pady=8)
+        self.cells: list[tk.Label] = []
+        self._card_sig = None
+        ttk.Button(f, text="Close", command=self.destroy).pack(anchor="e")
+        self._refresh()
+
+    def _new_card(self) -> None:
+        if messagebox.askyesno("Rage bingo", "Throw away this card and get a new one? Marked squares are lost.", parent=self):
+            self.app.challenges.new_card(self.app.settings)
+            self.app._save_soon()
+            self._refresh()
+
+    def _build_grid(self, card: dict) -> None:
+        for w in self.cells:
+            w.destroy()
+        self.cells = []
+        n = card["size"]
+        for i, cell in enumerate(card["cells"]):
+            text = "FREE" if cell == ch_mod.FREE else ch_mod.BINGO[cell][0]
+            lab = tk.Label(self.grid_frame, text=text, wraplength=105, justify="center", font=("Segoe UI", 9),
+                           bg=PANEL, fg=FG, relief="flat", padx=4, pady=4)
+            lab.grid(row=i // n, column=i % n, sticky="nsew", padx=2, pady=2)
+            self.cells.append(lab)
+        for k in range(n):
+            self.grid_frame.columnconfigure(k, weight=1, uniform="c")
+            self.grid_frame.rowconfigure(k, weight=1, uniform="r")
+
+    def _refresh(self) -> None:
+        if not self.winfo_exists():
+            return
+        ch = self.app.challenges
+        for (name, bar, txt), (cid, text, frac, st) in zip(self.rows, ch.progress()):
+            mark = {"done": "\u2714 ", "failed": "\u2718 "}.get(st, "")
+            name.configure(text=mark + text, foreground=GREEN if st == "done" else (DIM if st == "failed" else FG))
+            bar.configure(value=frac)
+            txt.configure(text="done!" if st == "done" else "failed" if st == "failed" else ch.progress_text(cid))
+        card = ch.state["bingo"]
+        sig = (card["week"], tuple(card["cells"]))
+        if sig != self._card_sig:
+            self._card_sig = sig
+            self._build_grid(card)
+        marked = set(card["marked"])
+        for lab, cell in zip(self.cells, card["cells"]):
+            on = cell in marked
+            lab.configure(bg=GOLD if on else PANEL, fg="#1e1f24" if on else FG)
+        lines = ch.lines()
+        self.bingo_title.configure(text=f"Rage bingo  ({card['week']})" + (f"   BINGO x{lines}!" if lines else ""))
+        self.after(1000, self._refresh)
+
+
 # --------------------------------------------------------------------------- main app
 class App:
     def __init__(self, root: tk.Tk, minimized: bool = False):
@@ -821,6 +930,17 @@ class App:
         self._hotkey_sig = None
         self.soundboard_status = ""
         self._gate_db = -100.0            # effective minimum loudness (read by the audio thread)
+        self._replay_buf: deque = deque()   # (mic block, score) for the instant replay - memory only
+        self._replay_len = 0
+        self._replay_on = False
+        self._last_replay = -1e9
+        self._last_apology = -1e9
+        self._chaos_next = 0.0
+        self._chaos_hold_until = 0.0
+        self._last_fx = "off"
+        self.overlay: ov_mod.Overlay | None = None
+        self.challenges = ch_mod.Challenges(self.settings["fun"].setdefault("ch", {}))
+        self.challenges.roll(self.settings)
         self._typing: list[float] | None = None   # levels collected while measuring the keyboard
         self._typing_end = 0.0
 
@@ -956,6 +1076,9 @@ class App:
         a.to_speakers = s["anger_to_speakers"]
         a.to_vmic = s["anger_to_vmic"] and s["vmic_enabled"]
         self._gate_db = s["min_level_db"] if s["min_level_db"] > GATE_OFF else -100.0
+        self._replay_on = bool(s["replay_enabled"])
+        if hasattr(self, "pranks_note"):
+            self.root.after_idle(self._sync_overlay)
         if not self.alarming or s["voice_persona"] != RANDOM_PERSONA:
             self.library.persona = s["voice_persona"] if s["voice_persona"] != RANDOM_PERSONA else self._random_persona()
         pt = self.engine.passthrough
@@ -1024,6 +1147,7 @@ class App:
         self.calib_btn.pack(side="left", padx=6)
         ttk.Button(btns, text="History", command=lambda: HistoryWindow(self)).pack(side="left")
         ttk.Button(btns, text="Achievements", command=lambda: AchievementsWindow(self)).pack(side="left", padx=6)
+        ttk.Button(btns, text="Challenges", command=self._open_challenges).pack(side="left")
         self.v_muted = tk.BooleanVar(value=False)
         ttk.Checkbutton(btns, text="Mute alarm", variable=self.v_muted,
                         command=lambda: setattr(self.alarm, "muted", self.v_muted.get())).pack(side="right")
@@ -1209,9 +1333,13 @@ class App:
         V["achievement_to_vmic"] = self._var("achievement_to_vmic", B)
         ttk.Checkbutton(row, text="...in voice chat too", variable=V["achievement_to_vmic"]).pack(side="left", padx=8)
         ttk.Button(row, text="Achievements", command=lambda: AchievementsWindow(self)).pack(side="right")
-        wrap_label(t, "The character speaks the \"Voice\" sounds in the Sound and Slurs lists, plus the comments. "
-                      "Comments and the calm-down reaction play where the anger alarm plays (Sound tab).",
-                   width=600).pack(anchor="w", pady=(10, 0))
+        row = ttk.Frame(t)
+        row.pack(fill="x", pady=(10, 0))
+        V["overlay_enabled"] = self._var("overlay_enabled", B)
+        ttk.Checkbutton(row, text="Game overlay (rage meter on top of games, drag it anywhere)",
+                        variable=V["overlay_enabled"]).pack(side="left")
+        V["overlay_locked"] = self._var("overlay_locked", B)
+        ttk.Checkbutton(row, text="Lock (clicks go through)", variable=V["overlay_locked"]).pack(side="left", padx=10)
 
         # Pranks tab
         t = ttk.Frame(nb, padding=12)
@@ -1235,16 +1363,25 @@ class App:
         self._choice(row, "timeout_seconds", TIMEOUTS, width=5).pack(side="left", padx=6)
         V["timeout_swears"] = self._var("timeout_swears", B)
         ttk.Checkbutton(row, text="swear words too", variable=V["timeout_swears"]).pack(side="left", padx=8)
-        wrap_label(t, "Everyone hears an announcement that you've been muted, and a blip when you're back.",
-                   width=600).pack(anchor="w")
         row = ttk.Frame(t)
         row.pack(fill="x", pady=(10, 0))
         V["hold_music"] = self._var("hold_music", B)
         ttk.Checkbutton(row, text="Hold music in voice chat while I'm angry (\"please hold while they calm down\")",
                         variable=V["hold_music"]).pack(side="left")
-        wrap_label(t, "These only affect what people in voice chat hear, so they need the Voice chat tab set up. "
-                      "Bleeps, comments and time-out announcements use the character from the Fun tab.",
-                   width=600).pack(anchor="w", pady=(10, 0))
+        row = ttk.Frame(t)
+        row.pack(fill="x", pady=(6, 0))
+        V["replay_enabled"] = self._var("replay_enabled", B)
+        ttk.Checkbutton(row, text="Instant replay of my rage after I calm down:", variable=V["replay_enabled"]).pack(side="left")
+        self._choice(row, "replay_style", REPLAY_STYLES, width=13).pack(side="left", padx=6)
+        row = ttk.Frame(t)
+        row.pack(fill="x", pady=(6, 0))
+        V["apology"] = self._var("apology", B)
+        ttk.Checkbutton(row, text="Auto-apology: my character says sorry for me after a slur", variable=V["apology"]).pack(side="left")
+        row = ttk.Frame(t)
+        row.pack(fill="x", pady=(6, 0))
+        V["chaos_enabled"] = self._var("chaos_enabled", B)
+        ttk.Checkbutton(row, text="Chaos mode: random harmless pranks", variable=V["chaos_enabled"]).pack(side="left")
+        self._choice(row, "chaos_freq", CHAOS_FREQS, width=18).pack(side="left", padx=6)
 
         # Soundboard tab
         t = ttk.Frame(nb, padding=12)
@@ -1387,6 +1524,14 @@ class App:
         r = a.process(block, t, hold=hold)
         if self._typing is not None and not hold:
             self._typing.append(r.level_db)
+        if self._replay_on:
+            self._replay_buf.append((block, r.score))
+            self._replay_len += len(block)
+            while self._replay_len > REPLAY_BUFFER * self.engine.sr and len(self._replay_buf) > 1:
+                self._replay_len -= len(self._replay_buf.popleft()[0])
+        elif self._replay_buf:
+            self._replay_buf.clear()
+            self._replay_len = 0
         det = self.detector
         if det is not None:
             det.min_level_db = self._gate_db
@@ -1485,15 +1630,16 @@ class App:
                 self.alarm.play_once(s["slur_sound"], speakers=speakers, vmic=vmic, variant=kind)
         if s["slur_triggers_alarm"] and self.analyzer is not None:
             self.analyzer.boost(s["threshold"] + 15)
-        self._ui_q.put(("word", (self.alarming, kind)))
+        self._ui_q.put(("word", (self.alarming, kind, lang)))
 
     def _punish(self, kind: str) -> None:
         """Time-out and voice effect after a bad word (voice chat only)."""
         s = self.settings
         pt = self.engine.passthrough
-        if pt is None or self.engine.vmic is None:
-            return
         now = time.monotonic()
+        if pt is None or self.engine.vmic is None:
+            self._apologise(kind, now)
+            return
         effect = s["slur_effect"]
         if effect == "random":
             effect = random.choice(["chipmunk", "demon", "robot", "echo"])
@@ -1504,6 +1650,8 @@ class App:
             self.alarm.play_once(f"@muted:{s['voice_lang']}", speakers=True, vmic=True)
             self.log.info("Time-out: muted in voice chat for %.0f s", secs)
             self._achieved(self.fun.timeout())
+            self._ch("muted")
+        self._apologise(kind, now)
         if effect != "off":
             if now < self._timeout_until:
                 self._fx_pending = (effect, float(s["slur_effect_seconds"]))   # starts when the time-out ends
@@ -1631,6 +1779,39 @@ class App:
             messagebox.showerror("Start with Windows", f"Couldn't change that:\n{e}")
         self.v_startup.set(startup_enabled())
 
+    def _apologise(self, kind: str, now: float) -> None:
+        s = self.settings
+        if s["apology"] and kind == "slur" and now - self._last_apology >= APOLOGY_COOLDOWN:
+            self._last_apology = now
+            self.alarm.play_once(f"@sorry:{s['voice_lang']}", speakers=True, vmic=self.engine.vmic is not None)
+            self._ch("apology")
+
+    def _make_replay(self) -> np.ndarray | None:
+        """The loudest few seconds of the last rage, slowed down / sped up. Built from memory only."""
+        buf = list(self._replay_buf)
+        self._replay_buf.clear()
+        self._replay_len = 0
+        if len(buf) < 5:
+            return None
+        sr = self.engine.sr
+        n = max(1, int(REPLAY_SECONDS * sr / len(buf[0][0])))
+        scores = np.array([sc for _, sc in buf])
+        start = 0 if len(scores) <= n else int(np.argmax(np.convolve(scores, np.ones(n), "valid")))
+        audio = np.concatenate([b for b, _ in buf[start:start + n]]).astype(np.float64)
+        peak = float(np.abs(audio).max())
+        if peak < 1e-3:
+            return None
+        audio *= 0.8 / peak
+        style = self.settings["replay_style"]
+        if style == "random":
+            style = random.choice(["slowmo", "chipmunk", "normal"])
+        speed = {"slowmo": 0.7, "chipmunk": 1.5}.get(style, 1.0)
+        clip = resample(audio, sr * speed, REF_SR)
+        fade = int(0.03 * REF_SR)
+        clip[:fade] *= np.linspace(0, 1, fade)
+        clip[-fade:] *= np.linspace(1, 0, fade)
+        return clip.astype(np.float32)
+
     def _set_alarm(self, on: bool, calmed: bool = False) -> None:
         s = self.settings
         if on and not self.alarming:
@@ -1641,14 +1822,20 @@ class App:
             if s["voice_persona"] == RANDOM_PERSONA:
                 self.library.persona = self._random_persona()
             self._episode_fx = random.choice(["chipmunk", "demon", "robot", "echo"])
+            started = self.fun.listen_started
+            self._ch("episode_start", now=self._alarm_started,
+                     since_listen=(self._alarm_started - started) if started is not None else 1e9)
             if situation:
                 self.log.info("Situation: %s", situation)
                 self._announce(f"@{situation}:{s['voice_lang']}")    # queued before the alarm starts: plays first
-        elif not on and self.alarming:
+                self._ch("comment")
+        res = None
+        if not on and self.alarming:
             res = self.events.end_episode()
             if res:
                 fine = s["jar_fine_anger"] if s["jar_enabled"] else 0.0
                 self._achieved(self.fun.episode_end(res[0], res[1], fine))
+                self._ch("episode_end", duration=res[0], peak=res[1])
         was = self.alarming
         self.alarming = on
         self.alarm.active = on
@@ -1656,9 +1843,22 @@ class App:
             self._calm_since = None
         if was and not on and calmed and not self.alarm.muted:
             lang = s["voice_lang"]
-            for name in {"praise": [f"@calm:{lang}"], "slowclap": ["Slow clap"], "applause": ["Applause"],
-                         "praise_clap": [f"@calm:{lang}", "Slow clap"]}.get(s["calm_reaction"], []):
+            now = time.monotonic()
+            if s["replay_enabled"] and res and res[0] >= 3 and now - self._last_replay >= REPLAY_COOLDOWN:
+                clip = self._make_replay()
+                if clip is not None:
+                    self._last_replay = now
+                    vm = self.engine.vmic is not None
+                    self.alarm.play_once(f"@replay:{lang}", speakers=True, vmic=vm)
+                    self.alarm.play_once(clip, speakers=True, vmic=vm)
+                    self.log.info("Instant replay (%.1f s)", len(clip) / REF_SR)
+                    self._ch("replay")
+            names = {"praise": [f"@calm:{lang}"], "slowclap": ["Slow clap"], "applause": ["Applause"],
+                     "praise_clap": [f"@calm:{lang}", "Slow clap"]}.get(s["calm_reaction"], [])
+            for name in names:
                 self._announce(name)
+            if names:
+                self._ch("applause")
 
     def _situation(self) -> str | None:
         """Is there something to comment on as an anger episode starts? (night > broken streak > again)"""
@@ -1715,6 +1915,7 @@ class App:
         if vmic or speakers:
             self.alarm.stop_all()
             self.alarm.play_once(name, speakers=speakers, vmic=vmic)
+            self._ui_q.put(("ev", "soundboard"))
 
     def _on_hotkey(self, hid: int) -> None:   # hotkey thread
         slot = (hid - 1) // 2
@@ -1869,6 +2070,7 @@ class App:
             latest = self._latest
         if not self.engine.running or latest is None or self.analyzer is None:
             self.status_label.configure(text="Not listening", fg=DIM)
+            self._overlay_update(now, None)
             if visible:
                 self._draw(0, s["threshold"])
             self.root.after(150, self._tick)
@@ -1902,6 +2104,7 @@ class App:
         elif self._typing is None:     # no alarm while measuring the keyboard
             self._update_alarm(score, s["threshold"], now)
 
+        self._overlay_update(now, score)
         if self._timeout_until > now:
             self.sub_label.configure(text=f"Time-out: you're muted in voice chat for {math.ceil(self._timeout_until - now)} s", fg=RED)
         elif self._slur_flash and now - self._slur_flash[0] < 2.5:
@@ -1978,9 +2181,12 @@ class App:
             except queue.Empty:
                 break
             if kind == "word":
-                alarming, word_kind = arg
+                alarming, word_kind, lang = arg
                 self._achieved(self.fun.word(alarming, s["jar_fine_word"] if s["jar_enabled"] else 0.0))
+                self._ch("word", kind=word_kind, lang=lang, alarming=alarming, words_today=self.fun.words_today)
                 self._punish(word_kind)
+            elif kind == "ev":
+                self._ch(arg)
         vm = self.engine.vmic
         if self._timeout_until and now >= self._timeout_until:
             self._timeout_until = 0.0
@@ -1999,17 +2205,26 @@ class App:
         if vm is None:
             mode = "off"
         self.engine.fx_mode, self.engine.fx_intensity = mode, intensity
-        want_hold = bool(s["hold_music"] and self.alarming and vm is not None and now - self._alarm_started > 1.5)
+        if mode != self._last_fx:
+            self._last_fx = mode
+            if mode != "off":
+                self._ch("effect", mode=mode)
+        self._chaos_tick(now, vm)
+        want_hold = bool(vm is not None and ((s["hold_music"] and self.alarming and now - self._alarm_started > 1.5)
+                                             or now < self._chaos_hold_until))
         if want_hold and self._hold_sink is not vm:
             clip, _ = self.library.render("Hold music", 0.0, False)
             vm.start_loop(clip, 0.5 * self.alarm.volume)
             if self._hold_sink is None:
                 self.alarm.play_once(f"@hold:{s['voice_lang']}", speakers=False, vmic=True)
+                self._ch("hold")
             self._hold_sink = vm
         elif not want_hold and self._hold_sink is not None:
             self._hold_sink.stop_loop()
             self._hold_sink = None
         self._achieved(self.fun.tick(dt, self.engine.running, self.alarming, mode == "chipmunk"))
+        self.challenges.roll(s)
+        self._ch_notes(self.challenges.tick(dt, self.engine.running, self.alarming))
         if self.root.state() != "iconic":
             self.jar_label.configure(text=f"In the jar: {fun.fmt_money(self.fun.state['jar'], s['jar_currency'])}"
                                           f"   (paid so far: {fun.fmt_money(self.fun.state['jar_paid'], s['jar_currency'])})")
@@ -2019,12 +2234,164 @@ class App:
         self._shake(now)
         self._flash(now)
 
-    def _achieved(self, ids: list[str]) -> None:
+    def _chaos_tick(self, now: float, vm) -> None:
+        s = self.settings
+        if not (s["chaos_enabled"] and self.engine.running and vm is not None and not self.alarming
+                and now >= self._timeout_until and self._calib_end is None and self._typing is None):
+            self._chaos_next = 0.0
+            return
+        mean = CHAOS_MEAN.get(s["chaos_freq"], 480)
+        if self._chaos_next == 0.0:
+            self._chaos_next = now + min(3 * mean, max(0.25 * mean, random.expovariate(1 / mean)))
+        elif now >= self._chaos_next:
+            self._chaos_next = 0.0
+            self._chaos(now)
+
+    def _chaos(self, now: float) -> None:
+        """One random harmless prank, heard in voice chat (and on the speakers)."""
+        lang = self.settings["voice_lang"]
+        kind = random.choice(["sound", "sound", "effect", "effect", "fakemute", "hold", "line", "applause", "fanfare"])
+        a = self.alarm
+        if kind == "sound":
+            name = random.choice(snd.FUNNY)
+            a.play_once(name, speakers=True, vmic=True)
+            msg = name.lower()
+        elif kind == "effect":
+            self._fx_mode, self._fx_until = random.choice(["chipmunk", "demon", "robot", "echo"]), now + 8
+            msg = f"{self._fx_mode} voice for 8 seconds"
+        elif kind == "fakemute":
+            for name in ("Mute", f"@muted:{lang}", f"@kidding:{lang}"):
+                a.play_once(name, speakers=True, vmic=True)
+            msg = "fake time-out"
+        elif kind == "hold":
+            self._chaos_hold_until = now + 10
+            msg = "10 seconds of hold music"
+        elif kind == "line":
+            a.play_once("Voice: Swedish" if lang == "sv" else "Voice: English", speakers=True, vmic=True,
+                        intensity=random.random())
+            msg = "a random \"calm down\""
+        elif kind == "applause":
+            a.play_once(random.choice(["Applause", "Slow clap"]), speakers=True, vmic=True)
+            msg = "applause out of nowhere"
+        else:
+            a.play_once("Achievement", speakers=True, vmic=True)
+            msg = "a fake achievement fanfare"
+        self.log.info("Chaos: %s", msg)
+        self.show_toast(f"Chaos mode: {msg}", 4000)
+        self._ch("chaos")
+
+    # ---------------------------------------------------------------- challenges, bingo, overlay, wrapped
+    def _ch(self, name: str, **kw) -> None:
+        try:
+            self._ch_notes(self.challenges.event(name, **kw))
+        except Exception:
+            self.log.exception("Challenge event %s failed", name)
+
+    def _ch_notes(self, notes: list[tuple]) -> None:
+        if not notes:
+            return
+        s = self.settings
+        self._save_soon()
+        for note in notes:
+            if note[0] == "challenge":
+                self.log.info("Challenge done: %s", note[1])
+                extra = ""
+                if s["jar_enabled"] and self.fun.state["jar"] > 0 and s["jar_fine_word"] > 0:
+                    off = min(self.fun.state["jar"], s["jar_fine_word"])
+                    self.fun.state["jar"] = round(self.fun.state["jar"] - off, 2)
+                    extra = f"  (-{fun.fmt_money(off, s['jar_currency'])} off the swear jar)"
+                self.show_toast(f"\u2714  Challenge done: {note[1]}{extra}")
+                self._achieved(self.fun.unlock("challenge"), quiet=True)
+                if s["achievement_sound"]:
+                    self.alarm.play_once("Achievement", speakers=True, vmic=False)
+            elif note[0] == "all_three":
+                self._achieved(self.fun.unlock("all_three"))
+            elif note[0] == "bingo":
+                self.log.info("Bingo: %d line(s)", note[1])
+                self.show_toast(f"\u2605  BINGO!  {note[1]} line{'s' if note[1] > 1 else ''} on your rage bingo card")
+                self._achieved(self.fun.unlock("bingo"), quiet=True)
+                if s["achievement_sound"]:
+                    self.alarm.play_once("Achievement", speakers=True, vmic=False)
+            elif note[0] == "blackout":
+                self._achieved(self.fun.unlock("blackout"))
+            elif note[0] == "cell" and self._toast_job is None:
+                self.show_toast(f"Bingo square: {note[1]}", 3000)
+
+    def _open_challenges(self) -> None:
+        win = getattr(self, "_ch_win", None)
+        if win is not None and win.winfo_exists():
+            win.lift()
+            return
+        self._ch_win = ChallengesWindow(self)
+
+    def _sync_overlay(self) -> None:
+        s = self.settings
+        if s["overlay_enabled"] and self.overlay is None:
+            self.overlay = ov_mod.Overlay(self.root, s["overlay_pos"], self._overlay_moved,
+                                          lambda: self.vars["overlay_locked"].set(True),
+                                          lambda: self.vars["overlay_enabled"].set(False))
+            self.overlay.update_idletasks()
+            self.overlay.set_locked(bool(s["overlay_locked"]))
+        elif not s["overlay_enabled"] and self.overlay is not None:
+            self.overlay.destroy()
+            self.overlay = None
+        if self.overlay is not None and self.overlay.locked != bool(s["overlay_locked"]):
+            self.overlay.set_locked(bool(s["overlay_locked"]))
+
+    def _overlay_moved(self, pos: str) -> None:
+        self.settings["overlay_pos"] = pos
+        self._save_soon()
+
+    def _overlay_update(self, now: float, score: float | None) -> None:
+        ov = self.overlay
+        if ov is None:
+            return
+        s = self.settings
+        if self._timeout_until > now:
+            status, color = f"MUTED  {math.ceil(self._timeout_until - now)} s", RED
+        else:
+            status, color = self.status_label.cget("text"), self.status_label.cget("fg")
+        info = []
+        if s["slur_enabled"]:
+            info.append(f"{self.events.today['slurs']} bad words")
+        if s["jar_enabled"]:
+            info.append(f"jar {fun.fmt_money(self.fun.state['jar'], s['jar_currency'])}")
+        if self.engine.running:
+            info.append(f"calm {fmt_duration(self.fun.streak)}")
+        try:
+            ov.show(status, score, s["threshold"], self.alarming, self._flash_on, "  \u00b7  ".join(info), color)
+        except tk.TclError:
+            self.overlay = None
+
+    def wrapped_menu(self, button, show_words: bool = False) -> None:
+        m = tk.Menu(self.root, tearoff=0)
+        for key, (label, _) in wrapped.PERIODS.items():
+            m.add_command(label=label, command=lambda k=key: self.open_wrapped(k, show_words))
+        m.tk_popup(button.winfo_rootx(), button.winfo_rooty() + button.winfo_height())
+
+    def open_wrapped(self, period: str, show_words: bool = False) -> None:
+        s = self.settings
+        try:
+            st = wrapped.stats(self.events.rows(), period)
+            page = wrapped.build_html(st, self.fun.state, s["jar_currency"], show_words, fun.TITLES, VERSION)
+            path = LOG_DIR / "rage-wrapped.html"
+            path.write_text(page, encoding="utf-8")
+        except Exception as e:
+            self.log.exception("Rage Wrapped failed")
+            messagebox.showerror("Rage Wrapped", f"Couldn't make the report:\n{e}")
+            return
+        self.log.info("Rage Wrapped (%s) written", period)
+        webbrowser.open(path.as_uri())
+
+    def _achieved(self, ids: list[str], quiet: bool = False) -> None:
         if not ids:
             return
         self._save_soon()
         for aid in ids:
             self.log.info("Achievement unlocked: %s", aid)
+        self._ch("achievement")
+        if quiet:
+            return
         if len(ids) == 1:
             self.show_toast(f"\u2605  Achievement unlocked: {fun.TITLES[ids[0]]}  -  {fun.DESCRIPTIONS[ids[0]]}")
         else:
@@ -2051,6 +2418,7 @@ class App:
             return
         self.events.jar_paid(fun.fmt_money(owed, cur))
         self._achieved(self.fun.empty_jar())
+        self._ch("jar_paid")
         self._save_soon()
 
     def _window_pos(self) -> tuple[int, int] | None:
@@ -2270,6 +2638,8 @@ class App:
             self.detector.stop()
         if self._hotkeys is not None:
             self._hotkeys.stop()
+        if self.overlay is not None:
+            self.overlay.destroy()
         self.alarm.stop()
         self.engine.stop()
         self.log.info("Exiting")

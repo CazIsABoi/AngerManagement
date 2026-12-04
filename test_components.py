@@ -452,6 +452,99 @@ def test_min_level():
     check(any(q[0] == "final" for q in det._q.queue), "and hears them with the setting off")
 
 
+def test_challenges():
+    from datetime import date, datetime
+    import challenges as ch
+    st = {}
+    settings = {"slur_enabled": True, "slur_swears": True, "timeout_enabled": True, "hold_music": True}
+    c = ch.Challenges(st)
+    c.roll(settings, date(2026, 12, 7))
+    day = st["day"]
+    check(len(day["ids"]) == 3 and len(set(day["ids"])) == 3, "3 daily challenges")
+    c2 = ch.Challenges({})
+    c2.roll(settings, date(2026, 12, 7))
+    check(c2.state["day"]["ids"] == day["ids"], "same challenges for everyone on the same day")
+    card = st["bingo"]
+    n = card["size"]
+    check(n in (4, 5) and len(card["cells"]) == n * n and card["cells"].count(ch.FREE) == 1
+          and (n % 2 == 0 or card["cells"][n * n // 2] == ch.FREE), "bingo card with one free square (middle on 5x5)")
+    check(card["week"] == "2026-W50", "card is for this week")
+    # force a known card and challenges
+    card.update(size=3, cells=["night", "muted", "hold", "peak90", ch.FREE, "rage30", "quick10", "replay", "chaos"],
+                marked=[ch.FREE], lines=0, full=False)
+    day.update(ids=["quick_calm", "streak_30", "few_episodes"], done=[], failed=[], p={})
+    notes = c.event("episode_start", now=0.0, when=datetime(2026, 12, 7, 2, 0), since_listen=30)
+    check(("cell", ch.BINGO["night"][0]) in notes and "night" in card["marked"], "night square marked")
+    c.event("muted")
+    notes = c.event("hold")
+    check(("bingo", 1) in notes, f"first line -> bingo ({notes})")
+    for _ in range(3):
+        c.event("episode_end", duration=6, peak=70)
+    check("quick_calm" in day["done"], "calm down quickly 3 times")
+    c.event("episode_start", now=100.0, when=datetime(2026, 12, 7, 12, 0))
+    check("few_episodes" not in day["failed"], "2 episodes is still fine")
+    c.event("episode_start", now=1000.0, when=datetime(2026, 12, 7, 12, 0))
+    check("few_episodes" in day["failed"], "more than 2 episodes fails that challenge")
+    notes = []
+    for _ in range(1900):
+        notes += c.tick(1.0, listening=True, alarming=False)
+    check(("challenge", ch.CHALLENGES["streak_30"][0]) in notes and "streak_30" in day["done"], "30 minute calm streak")
+    check([x for x in c.progress() if x[0] == "few_episodes"][0][3] == "failed", "progress shows failed")
+    got = []
+    for cell in ("replay", "chaos"):
+        got += c.event(cell)
+    got += c.event("episode_end", duration=40, peak=95)
+    check(card["full"] and c.lines() == 8 and ("blackout",) in got, "full card: every line, blackout reported once")
+    check(c.event("episode_end", duration=40, peak=95) == [], "no repeats once full")
+    c.roll(settings, date(2026, 12, 8))
+    check(st["day"]["date"] == "2026-12-08" and st["bingo"]["week"] == "2026-W50", "new challenges next day, same card")
+    c.roll(settings, date(2026, 12, 14))
+    check(st["bingo"]["week"] == "2026-W51" and st["bingo"]["marked"] == [ch.FREE], "new card on Monday")
+    small = ch.Challenges({})
+    small.roll({}, date(2026, 12, 7))
+    check(all(cell == ch.FREE or ch.BINGO[cell][1] is None for cell in small.state["bingo"]["cells"]),
+          "card only has squares that can happen with your settings")
+
+
+def test_wrapped():
+    from datetime import date
+    import fun
+    import wrapped
+    rows = [
+        {"date": "2026-12-01", "time": "02:10:00", "type": "anger", "duration_s": "75.0", "peak": "96", "detail": "Beep"},
+        {"date": "2026-12-01", "time": "02:30:00", "type": "anger", "duration_s": "12.0", "peak": "80", "detail": "Beep"},
+        {"date": "2026-12-03", "time": "18:00:00", "type": "anger", "duration_s": "5.0", "peak": "70", "detail": "Beep"},
+        {"date": "2026-12-03", "time": "18:01:00", "type": "slur", "detail": "f*n (sv)", "word": "fan"},
+        {"date": "2026-12-03", "time": "18:02:00", "type": "slur", "detail": "f*n (sv)", "word": "fan"},
+        {"date": "2026-12-03", "time": "18:03:00", "type": "slur", "detail": "s**t (en)", "word": "shit"},
+        {"date": "2026-10-01", "time": "12:00:00", "type": "anger", "duration_s": "500.0", "peak": "99", "detail": "Beep"},
+        {"date": "2026-12-04", "time": "10:00:00", "type": "jar", "detail": "paid 20 kr"},
+    ]
+    st = wrapped.stats(rows, "week", date(2026, 12, 4))
+    check(st["episodes"] == 3 and st["words"] == 3 and st["longest"][2] == 75 and st["peak"][2] == 96, "week stats")
+    check(st["worst_day"] == (date(2026, 12, 1), 2) and st["worst_hour"] == 2, "angriest day and hour")
+    check(st["top_words"][0] == ("fan", 2) and st["langs"] == {"sv": 2, "en": 1} and st["paid"] == ["20 kr"], "words and jar")
+    check(wrapped.persona(st)[0] == "The Night Goblin", "night rage persona")
+    check(wrapped.stats(rows, "all", date(2026, 12, 4))["longest"][2] == 500, "all time includes older episodes")
+    page = wrapped.build_html(st, {"jar": 15.0, "jar_paid": 20.0, "best_streak": 5000, "unlocked": {"triggered": "2026-12-01"}},
+                              "kr", False, fun.TITLES, "1.5.0")
+    check(page.startswith("<!DOCTYPE html>") and "Rage Wrapped" in page and "f*n" in page and ">fan<" not in page,
+          "report page, words masked")
+    check("http" not in page.split("<footer>")[0], "report is self-contained")
+    shown = wrapped.build_html(st, {}, "kr", True, fun.TITLES, "1.5.0")
+    check("<b>fan</b>" in shown, "words shown when asked")
+    empty = wrapped.stats([], "week", date(2026, 12, 4))
+    check(wrapped.persona(empty)[0] == "The Monk" and "Rage Wrapped" in wrapped.build_html(empty, {}, "", False, {}, "x"),
+          "empty period works")
+
+
+def test_false_friends():
+    import slur_detector as sd
+    check(sd.false_friend("sluta", "sv") and sd.false_friend("slutet", "sv") and sd.false_friend("prick", "sv"),
+          "Swedish 'sluta'/'slutet'/'prick' aren't swear words")
+    check(not sd.false_friend("slut", "en") and not sd.false_friend("fan", "sv"), "English 'slut' and Swedish 'fan' still count")
+
+
 def test_hotkeys():
     import hotkeys
     check(hotkeys.digit_keys(3) == [0x33, 0x63], "number row + numpad keys")
@@ -635,7 +728,9 @@ def main():
                          ("language pick", test_language_pick), ("word spans + partials", test_spans_and_partials),
                          ("voice effects", test_voice_fx), ("echo meter", test_echo_meter),
                          ("censor + time-out", test_censor_and_mute), ("characters", lambda: test_personas(tmp)),
-                         ("hotkeys", test_hotkeys), ("minimum loudness", test_min_level)]:
+                         ("hotkeys", test_hotkeys), ("minimum loudness", test_min_level),
+                         ("challenges + bingo", test_challenges), ("rage wrapped", test_wrapped),
+                         ("swedish false friends", test_false_friends)]:
             fn()
             print(f"ok   {name}")
     finally:
