@@ -118,6 +118,50 @@ class Resampler:
         return out
 
 
+class PitchShifter:
+    """Streaming pitch shifter ("chipmunk") for the voice going to voice chat.
+
+    Two read taps sweep across a short delay line at `ratio` speed, crossfaded so each tap's
+    jump back happens while it is silent. Cheap enough for the audio callback. Fades in/out
+    smoothly when switched on/off.
+    """
+
+    def __init__(self, sr: float, window_s: float = 0.045):
+        self.W = max(16, int(sr * window_s))
+        self.hist = np.zeros(self.W + 1, np.float32)
+        self.phase = 0.0
+        self.ratio = 1.0
+        self.wet = 0.0
+        self.fade = 1.0 / max(1, int(sr * 0.08))   # wet change per sample
+
+    def process(self, x: np.ndarray, ratio: float) -> np.ndarray:
+        n = len(x)
+        on = ratio > 1.001
+        if on:
+            self.ratio = ratio
+        if not on and self.wet <= 0.0:
+            self.hist = np.concatenate([self.hist, x])[-(self.W + 1):]
+            return x
+        buf = np.concatenate([self.hist, x])
+        H = len(self.hist)
+        i = np.arange(n)
+        ph = (self.phase - (self.ratio - 1.0) / self.W * (i + 1)) % 1.0
+        ph2 = (ph + 0.5) % 1.0
+        pos = H + i
+        grid = np.arange(len(buf))
+        a = np.interp(pos - ph * self.W, grid, buf)
+        b = np.interp(pos - ph2 * self.W, grid, buf)
+        g = np.sin(np.pi * ph) ** 2            # tap b's gain is cos^2 = 1 - g
+        shifted = a * g + b * (1.0 - g)
+        self.phase = float(ph[-1])
+        self.hist = buf[-(self.W + 1):]
+        target = 1.0 if on else 0.0
+        step = self.fade if target > self.wet else -self.fade
+        wet = np.clip(self.wet + step * (i + 1), 0.0, 1.0)
+        self.wet = float(wet[-1])
+        return (x * (1.0 - wet) + shifted * wet).astype(np.float32)
+
+
 class Passthrough:
     """Jitter buffer carrying mic audio from the input stream to the virtual-mic output."""
 
@@ -257,6 +301,7 @@ class AudioEngine:
         self.speaker: OutputSink | None = None
         self.vmic: OutputSink | None = None
         self.passthrough: Passthrough | None = None
+        self.pitch = 1.0              # >1 pitches the voice sent to voice chat up (chipmunk mode)
         self.sr = 44100.0
         self.on_block = None          # callable(t, mono_block) run on the worker thread
         self.last_block_time = 0.0
@@ -278,6 +323,7 @@ class AudioEngine:
         channels = max(1, min(4, int(info["max_input_channels"])))
         blocksize = 1 << math.ceil(math.log2(self.sr * 0.045))   # ~46 ms
         picker = ChannelPicker(channels)
+        shifter = PitchShifter(self.sr)
 
         if vmic_dev is not False:
             self.passthrough = Passthrough(self.sr)
@@ -301,8 +347,12 @@ class AudioEngine:
 
         def callback(indata, frames, t, status):
             mono = picker.mono(indata).copy()
-            if self.passthrough is not None:
-                self.passthrough.write(mono)
+            pt = self.passthrough
+            if pt is not None:
+                try:
+                    pt.write(shifter.process(mono, self.pitch))
+                except Exception:
+                    pt.write(mono)
             try:
                 self._q.put_nowait((time.monotonic(), mono))
             except queue.Full:

@@ -136,7 +136,11 @@ def test_updater(tmp: Path):
     (inst / "blocked_words.txt").write_text("mine\n")
     (inst / "sounds").mkdir()
     (inst / "sounds" / "user.mp3").write_bytes(b"user sound")
+    (inst / "sounds" / "_voice-sv-a0-1.mp3").write_bytes(b"old clip")
+    check("word_editor.py" in names and "fun.py" in names and "sounds/_voice-sv-a0-1.mp3" in names, "zip has new modules and voices")
     old, new, changed = updater.install_zip(zpath, inst)
+    check((inst / "sounds" / "_voice-sv-a0-1.mp3").read_bytes() == (ROOT / "sounds" / "_voice-sv-a0-1.mp3").read_bytes(),
+          "app voice clips replaced")
     check(old == "1.0.0" and new == updater.current_version(ROOT), "versions reported")
     check((inst / "app.py").read_text(encoding="utf-8") == (ROOT / "app.py").read_text(encoding="utf-8"), "code replaced")
     check((inst / "settings.json").read_text() == '{"threshold": 42}', "settings kept")
@@ -255,13 +259,119 @@ def test_alarm():
     shutil.rmtree(tmpd, ignore_errors=True)
 
 
+def test_fun_sounds(tmp: Path):
+    import sounds as snd
+    lib = SoundLibrary(ROOT / "sounds")
+    names = lib.names()
+    for n in snd.FUNNY + [snd.RANDOM_FUNNY]:
+        check(n in names, f"{n} listed")
+        clip, gap = lib.render(n, 0.5)
+        check(clip.dtype == np.float32 and 0.2 < len(clip) / REF_SR < 4 and np.isfinite(clip).all()
+              and 0.3 < np.abs(clip).max() <= 1.0, f"{n} renders")
+    check("Achievement" not in names, "fanfare is hidden from the lists")
+    lo, _ = lib.render("Duck quack", 0.0)
+    hi, _ = lib.render("Duck quack", 1.0)
+    check(len(hi) < len(lo), "funny sounds pitch up when escalating")
+    picks = {id(lib.render(snd.RANDOM_FUNNY, 0.5)[0]) for _ in range(6)}
+    check(len(picks) > 1, "random funny varies")
+    for n in snd.VOICES:
+        check(n in names, f"{n} listed (voice clips shipped)")
+        clip, gap = lib.render(n, 1.0)
+        check(0.3 < len(clip) / REF_SR < 4, f"{n} plays a clip")
+    check(not any(f.startswith("_") for f in lib.file_names()), "voice clips aren't listed as user sounds")
+    # no clips -> falls back to a beep instead of failing
+    empty = SoundLibrary(tmp / "nosounds")
+    check("Voice: Swedish" not in empty.names(), "voices hidden when clips are missing")
+    check(len(empty.render("Voice: Swedish", 0.5)[0]) > 0, "missing voice clips fall back")
+
+
+def test_pitch_shifter():
+    from audio_io import PitchShifter
+    sr = 48000
+    t = np.arange(sr) / sr
+    x = (0.5 * np.sin(2 * np.pi * 200 * t)).astype(np.float32)
+    ps = PitchShifter(sr)
+    y = np.concatenate([ps.process(x[k:k + 2048], 1.5) for k in range(0, len(x), 2048)])[sr // 4:]
+    f = np.fft.rfftfreq(len(y), 1 / sr)
+    peak = f[np.argmax(np.abs(np.fft.rfft(y * np.hanning(len(y)))))]
+    check(270 < peak < 330, f"chipmunk shifts 200 Hz up ~1.5x (got {peak:.0f})")
+    check(np.abs(y).max() <= 0.6, "no level boost")
+    ps2 = PitchShifter(sr)
+    check(np.array_equal(ps2.process(x[:2048], 1.0), x[:2048]), "off = untouched")
+    ps.process(x[:2048], 1.0)   # switching off fades out instead of cutting
+    check(ps.wet < 1.0, "fades back to normal voice")
+
+
+def test_word_pools(tmp: Path):
+    import slur_detector as sd
+    app = tmp / "pools"
+    app.mkdir()
+    pools = sd.effective_pools(["sv"], False)
+    check(pools["slurs_sv"] and not pools["slurs_en"] and not pools["swears_sv"], "defaults follow languages")
+    m = sd.build_matcher(app, ["sv"], False, {"slurs_en": True})
+    check(m.find("din neger") and m.find("you faggot"), "pool override adds English slurs to Swedish")
+    m = sd.build_matcher(app, ["sv", "en"], False, {"slurs_en": False})
+    check(not m.find("you faggot") and m.find("din neger"), "pool can be turned off")
+    custom, removed = sd.read_word_file(app)
+    check(custom == [] and removed == set(), "fresh word file")
+    sd.write_word_file(app, ["kneegrow", "idiot*"], {"neger*", "idiot*"})
+    custom, removed = sd.read_word_file(app)
+    check(custom == ["kneegrow", "idiot*"] and removed == {"neger*", "idiot*"}, "word file round-trips")
+    m = sd.build_matcher(app, ["sv"], False)
+    check(m.find("kneegrow") and not m.find("din neger") and not m.find("idioten"), "custom on, turned-off words skipped")
+    m = sd.build_matcher(app, ["sv"], False, {"custom": False})
+    check(not m.find("kneegrow"), "my-words pool can be turned off")
+    check(("custom", "kneegrow") in sd.all_words(app), "all_words lists custom words")
+
+
+def test_fun():
+    from datetime import datetime
+    import fun
+    st = {}
+    f = fun.FunTracker(st)
+    f.listening(0.0)
+    got = f.episode_start(10.0, datetime(2026, 1, 1, 3, 0))
+    check("triggered" in got and "speedrun" in got and "night_owl" in got, f"first episode achievements {got}")
+    check(f.episode_start(20.0, datetime(2026, 1, 1, 12, 0)) == [], "no repeats")
+    got = f.episode_end(31, 98, anger_fine=2)
+    check(set(got) == {"rage_quit", "meltdown"} and st["jar"] == 2, "long/peak episode + anger fine")
+    for k in range(3):
+        f.episode_start(30.0 + k, datetime(2026, 1, 1, 12, 0))
+    check("repeat_offender" in st["unlocked"], "5 episodes in 10 minutes")
+    got = []
+    for _ in range(10):
+        got += f.word(alarming=True, fine=10)
+    check({"double_trouble", "potty_mouth", "big_spender"} <= set(got) and st["jar"] == 102, "words + jar")
+    check(f.empty_jar() == ["paid_up"] and st["jar"] == 0 and st["jar_paid"] == 102, "pay up")
+    f.streak = 0
+    for _ in range(3700):
+        f.tick(1.0, listening=True, alarming=False, chipmunk=False)
+    check("zen_apprentice" in st["unlocked"] and st["best_streak"] >= 3600, "calm streak")
+    f.episode_start(5000.0)
+    check(f.streak == 0 and st["best_streak"] >= 3600, "streak resets, best kept")
+    for _ in range(12):
+        f.tick(1.0, listening=True, alarming=True, chipmunk=True)
+    check("helium" in st["unlocked"], "chipmunk achievement")
+    check(fun.fmt_money(5, "kr") == "5 kr" and fun.fmt_money(2.5, "$") == "$2.50", "money format")
+
+
+def test_settings_import_check():
+    import app
+    check(app._compatible("threshold", 70) and app._compatible("threshold", 70.5), "numbers accepted")
+    check(not app._compatible("threshold", "70") and not app._compatible("escalate", 1), "wrong types refused")
+    check(app._compatible("slur_languages", ["sv", "en"]) and not app._compatible("slur_languages", ["de"]), "languages checked")
+    check({"device", "baseline", "fun", "vmic_device"} <= app.LOCAL_KEYS, "machine-specific settings kept on import")
+
+
 def main():
     tmp = Path(tempfile.mkdtemp(prefix="am-test-"))
     try:
         for name, fn in [("sounds", lambda: test_sounds(tmp)), ("passthrough", test_passthrough),
                          ("resampler", test_resampler), ("word matcher", lambda: test_matcher(tmp)),
                          ("updater", lambda: test_updater(tmp)), ("event log", lambda: test_events(tmp)),
-                         ("alarm", test_alarm)]:
+                         ("alarm", test_alarm), ("funny sounds + voices", lambda: test_fun_sounds(tmp)),
+                         ("chipmunk", test_pitch_shifter), ("word pools", lambda: test_word_pools(tmp)),
+                         ("jar + achievements", test_fun), ("settings import", test_settings_import_check)]:
             fn()
             print(f"ok   {name}")
     finally:

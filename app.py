@@ -7,10 +7,16 @@ Run:  run.bat   (or  .venv\\Scripts\\python app.py)
 
 from __future__ import annotations
 
+import copy
 import json
 import math
 import os
 import queue
+import random
+import re
+import shutil
+import tempfile
+import zipfile
 import subprocess
 import sys
 import threading
@@ -27,8 +33,10 @@ from anger_detector import AngerAnalyzer, Baseline, Reading
 from audio_io import DEFAULT_DEVICE, AudioEngine, find_device, guess_virtual_cable, list_devices
 from logbook import EventLog, fmt_duration, setup_logging
 from sounds import REF_SR, SoundLibrary
+import fun
 import slur_detector as sd_mod
 import updater
+from word_editor import WordListWindow
 from version import UPDATE_BRANCH, UPDATE_REPO, VERSION
 
 APP_DIR = Path(__file__).resolve().parent
@@ -40,6 +48,11 @@ HYSTERESIS = 8.0
 GATE_TAIL = 0.30
 OFF = "Off"
 VB_CABLE_URL = "https://vb-audio.com/Cable/"
+FLASH_RED = "#5a1a1e"
+GOLD = "#e0b341"
+# Settings that belong to this computer or person and are never replaced by an imported settings file.
+LOCAL_KEYS = {"device", "speaker_device", "vmic_device", "vmic_enabled", "geometry", "setup_done",
+              "last_update_check", "settings_version", "baseline", "fun"}
 
 DEFAULTS = {
     "setup_done": False,
@@ -68,6 +81,17 @@ DEFAULTS = {
     "geometry": "",
     "baseline": {},
     "last_update_check": 0,
+    "word_pools": {},
+    "chipmunk": False,
+    "shake_window": True,
+    "flash_window": True,
+    "jar_enabled": True,
+    "jar_fine_word": 5.0,
+    "jar_fine_anger": 0.0,
+    "jar_currency": "kr",
+    "achievement_sound": True,
+    "achievement_to_vmic": False,
+    "fun": {},
     "settings_version": 2,
 }
 
@@ -186,6 +210,63 @@ class AlarmController(threading.Thread):
 
     def stop(self) -> None:
         self._stop.set()
+
+
+# --------------------------------------------------------------------------- settings import check
+def _compatible(key: str, value) -> bool:
+    """Is an imported value the right kind for this setting?"""
+    d = DEFAULTS[key]
+    if key == "slur_languages":
+        return isinstance(value, list) and bool(value) and all(v in ("sv", "en") for v in value)
+    if isinstance(d, bool):
+        return isinstance(value, bool)
+    if isinstance(d, (int, float)):
+        return isinstance(value, (int, float)) and not isinstance(value, bool)
+    return isinstance(value, type(d))
+
+
+# --------------------------------------------------------------------------- VB-Cable download
+def download_vb_cable(log) -> Path:
+    """Download the official VB-Cable driver pack, check its signature, return the setup exe."""
+    import platform
+    import urllib.request
+
+    def get(url: str, timeout: float = 20) -> bytes:
+        req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0 (AngerManagement)"})
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return r.read()
+
+    page = get(VB_CABLE_URL + "index.htm").decode("latin-1")
+    links = re.findall(r"https://download\.vb-audio\.com/Download_CABLE/VBCABLE_Driver_Pack(\d+)\.zip", page)
+    if not links:
+        raise RuntimeError("couldn't find the download link on vb-audio.com")
+    pack = max(links, key=int)
+    url = f"https://download.vb-audio.com/Download_CABLE/VBCABLE_Driver_Pack{pack}.zip"
+    log.info("Downloading %s", url)
+    folder = Path(tempfile.mkdtemp(prefix="vbcable_"))
+    zpath = folder / "pack.zip"
+    zpath.write_bytes(get(url, 60))
+    with zipfile.ZipFile(zpath) as z:
+        for n in z.namelist():
+            base = n.rsplit("/", 1)[-1]
+            if base and ".." not in n and ":" not in n:
+                (folder / base).write_bytes(z.read(n))
+    setups = sorted(folder.glob("VBCABLE_Setup*.exe"))
+    machine = platform.machine().lower()
+    pick = ([p for p in setups if "arm64" in p.name.lower()] if "arm" in machine else []) or \
+           [p for p in setups if "x64" in p.name.lower()] or [p for p in setups if "arm" not in p.name.lower()]
+    if not pick:
+        raise RuntimeError("the driver pack has no setup program")
+    exe = pick[0]
+    ps = "$s=Get-AuthenticodeSignature -LiteralPath $env:AM_FILE; $s.Status.ToString() + '|' + $s.SignerCertificate.Subject"
+    out = subprocess.run(["powershell", "-NoProfile", "-Command", ps], env=dict(os.environ, AM_FILE=str(exe)),
+                         capture_output=True, text=True, timeout=60,
+                         creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)).stdout.strip()
+    status, _, subject = out.partition("|")
+    if status != "Valid" or not any(k in subject for k in ("Burel", "VB-Audio", "VB-AUDIO")):
+        raise RuntimeError(f"the installer's signature didn't check out ({out or 'unknown'})")
+    log.info("VB-Cable setup verified: %s (%s)", exe.name, subject)
+    return exe
 
 
 # --------------------------------------------------------------------------- UI helpers
@@ -393,7 +474,7 @@ class SetupWizard(tk.Toplevel):
         ttk.Label(rr, text="Virtual cable:").pack(side="left")
         ttk.Combobox(rr, textvariable=self.v_vmic_dev, state="readonly", width=40,
                      values=device_names("output", [])).pack(side="left", padx=6)
-        ttk.Button(rr, text="Get VB-Cable", command=lambda: webbrowser.open(VB_CABLE_URL)).pack(side="left")
+        ttk.Button(rr, text="Install VB-Cable", command=self.app.install_vb_cable).pack(side="left")
         ttk.Label(opts, text="Send to voice chat:").pack(anchor="w", pady=(6, 0))
         ttk.Checkbutton(opts, text="Anger alarm", variable=self.v_anger_vmic).pack(anchor="w")
         cb = ttk.Checkbutton(opts, text="Slur bleeps", variable=self.v_slur_vmic)
@@ -444,6 +525,8 @@ class SetupWizard(tk.Toplevel):
             anger_to_vmic=self.v_anger_vmic.get(),
             slur_to_vmic=self.v_slur_vmic.get(),
         )
+        # The swear-word answer here decides the swear pools again.
+        s["word_pools"] = {k: v for k, v in (s.get("word_pools") or {}).items() if not k.startswith("swears_")}
         self.app.log.info("Setup finished: slurs=%s %s %s, vmic=%s", s["slur_enabled"], s["slur_languages"], s["slur_quality"], s["vmic_enabled"])
         calibrate = self.v_calibrate.get()
         self.grab_release()
@@ -474,15 +557,19 @@ class HistoryWindow(tk.Toplevel):
         f = ttk.Frame(self, padding=14)
         f.pack(fill="both", expand=True)
         ttk.Label(f, text="Last 14 days", style="Head.TLabel").pack(anchor="w")
-        days = ttk.Treeview(f, columns=("eps", "time", "peak", "slurs"), show="tree headings", height=7)
+        days = ttk.Treeview(f, columns=("eps", "time", "peak", "slurs", "jar"), show="tree headings", height=7)
         days.heading("#0", text="Date")
-        for c, t, w in (("eps", "Anger episodes", 110), ("time", "Time beeping", 110), ("peak", "Peak", 60), ("slurs", "Slurs", 60)):
+        for c, t, w in (("eps", "Anger episodes", 100), ("time", "Time beeping", 100), ("peak", "Peak", 50),
+                        ("slurs", "Words", 55), ("jar", "Swear jar", 80)):
             days.heading(c, text=t)
             days.column(c, width=w, anchor="center")
         days.column("#0", width=110)
         days.pack(fill="x", pady=(6, 14))
+        s = app.settings
         for d in app.events.daily_summary():
-            days.insert("", "end", text=d["date"], values=(d["episodes"], fmt_duration(d["anger_seconds"]), f"{d['peak']:.0f}", d["slurs"]))
+            fine = d["slurs"] * s["jar_fine_word"] + d["episodes"] * s["jar_fine_anger"]
+            days.insert("", "end", text=d["date"], values=(d["episodes"], fmt_duration(d["anger_seconds"]), f"{d['peak']:.0f}",
+                                                           d["slurs"], fun.fmt_money(fine, s["jar_currency"]) if s["jar_enabled"] else "-"))
 
         ttk.Label(f, text="Recent events", style="Head.TLabel").pack(anchor="w")
         ev = ttk.Treeview(f, columns=("type", "dur", "peak", "detail"), show="tree headings")
@@ -498,7 +585,40 @@ class HistoryWindow(tk.Toplevel):
         bar = ttk.Frame(f)
         bar.pack(fill="x", pady=(8, 0))
         ttk.Button(bar, text="Open logs folder", command=lambda: open_path(LOG_DIR)).pack(side="left")
+        ttk.Button(bar, text="Achievements", command=lambda: AchievementsWindow(app)).pack(side="left", padx=6)
         ttk.Button(bar, text="Close", command=self.destroy).pack(side="right")
+
+
+class AchievementsWindow(tk.Toplevel):
+    def __init__(self, app: "App"):
+        super().__init__(app.root)
+        self.title("Anger Management - Achievements")
+        self.configure(bg=BG)
+        self.geometry("560x520")
+        f = ttk.Frame(self, padding=14)
+        f.pack(fill="both", expand=True)
+        st = app.fun.state
+        got = st["unlocked"]
+        ttk.Label(f, text=f"Achievements  {len(got)}/{len(fun.ACHIEVEMENTS)}", style="Head.TLabel").pack(anchor="w")
+        cur = app.settings["jar_currency"]
+        ttk.Label(f, style="Dim.TLabel", text=(
+            f"Best calm streak: {fmt_duration(st['best_streak'])}    Words caught: {st.get('words_total') or 0}    "
+            f"Swear jar: {fun.fmt_money(st['jar'], cur)} owed, {fun.fmt_money(st['jar_paid'], cur)} paid")).pack(anchor="w", pady=(2, 8))
+        tv = ttk.Treeview(f, columns=("desc", "when"), show="tree headings")
+        tv.heading("#0", text="Achievement")
+        tv.heading("desc", text="How")
+        tv.heading("when", text="Unlocked")
+        tv.column("#0", width=150)
+        tv.column("desc", width=270)
+        tv.column("when", width=90, anchor="center")
+        tv.tag_configure("locked", foreground=DIM)
+        tv.tag_configure("got", foreground=GOLD)
+        for aid, title, desc in fun.ACHIEVEMENTS:
+            when = got.get(aid)
+            tv.insert("", "end", text=("\u2605 " if when else "   ") + title, values=(desc, when or "locked"),
+                      tags=("got" if when else "locked",))
+        tv.pack(fill="both", expand=True)
+        ttk.Button(f, text="Close", command=self.destroy).pack(anchor="e", pady=(8, 0))
 
 
 # --------------------------------------------------------------------------- main app
@@ -515,6 +635,15 @@ class App:
         self.engine.on_block = self._on_block
         self.alarm = AlarmController(self.engine, self.library)
         self.alarm.start()
+        if self.settings["fun"].get("words_total") is None:   # first run of 1.3: count past words from the log
+            self.settings["fun"]["words_total"] = sum(1 for r in self.events.rows() if r.get("type") == "slur")
+        self.fun = fun.FunTracker(self.settings["fun"])
+        self._ui_q: queue.Queue = queue.Queue()      # work handed from other threads to the Tk thread
+        self._last_tick = time.monotonic()
+        self._alarm_started = 0.0
+        self._shake_base: tuple[int, int] | None = None
+        self._flash_on = False
+        self._toast_job = None
 
         self.analyzer: AngerAnalyzer | None = None
         self.detector: sd_mod.SlurDetector | None = None
@@ -561,7 +690,7 @@ class App:
 
     # ---------------------------------------------------------------- settings
     def _load_settings(self) -> dict:
-        s = dict(DEFAULTS)
+        s = copy.deepcopy(DEFAULTS)
         try:
             saved = json.loads(SETTINGS_PATH.read_text(encoding="utf-8"))
             s.update({k: v for k, v in saved.items() if k in DEFAULTS})
@@ -586,7 +715,7 @@ class App:
     def save_settings(self) -> None:
         self._save_job = None
         self.settings["baseline"] = (self.analyzer.baseline if self.analyzer else self.baseline).to_dict()
-        if self.root.state() == "normal":
+        if self.root.state() == "normal" and self._shake_base is None:
             self.settings["geometry"] = self.root.geometry()
         try:
             SETTINGS_PATH.write_text(json.dumps(self.settings, indent=2), encoding="utf-8")
@@ -651,6 +780,8 @@ class App:
         self.banner_btn = ttk.Button(self.banner, text="Install update", command=self.install_available_update)
         self.banner_btn.pack(side="right", padx=8, pady=4)
 
+        self.toast = tk.Label(r, bg=GOLD, fg="#1e1f24", font=("Segoe UI", 10, "bold"), pady=5)
+
         self.status_label = tk.Label(r, text="Starting...", font=("Segoe UI", 26, "bold"), bg=BG, fg=FG)
         self.status_label.pack(pady=(12, 0))
         self.sub_label = tk.Label(r, text="", font=("Segoe UI", 11), bg=BG, fg=DIM)
@@ -676,6 +807,7 @@ class App:
         self.calib_btn = ttk.Button(btns, text="Calibrate my voice", command=self.calibrate)
         self.calib_btn.pack(side="left", padx=6)
         ttk.Button(btns, text="History", command=lambda: HistoryWindow(self)).pack(side="left")
+        ttk.Button(btns, text="Achievements", command=lambda: AchievementsWindow(self)).pack(side="left", padx=6)
         self.v_muted = tk.BooleanVar(value=False)
         ttk.Checkbutton(btns, text="Mute alarm", variable=self.v_muted,
                         command=lambda: setattr(self.alarm, "muted", self.v_muted.get())).pack(side="right")
@@ -774,11 +906,11 @@ class App:
         self.slur_sound_box.pack(side="left", padx=4)
         row = ttk.Frame(t)
         row.grid(row=3, column=0, columnspan=3, sticky="w", pady=(6, 0))
-        V["slur_swears"] = self._var("slur_swears", B, resync)
+        V["slur_swears"] = self._var("slur_swears", B, self._swears_changed)
         ttk.Checkbutton(row, text="Also catch swear words", variable=V["slur_swears"]).pack(side="left")
         V["slur_triggers_alarm"] = self._var("slur_triggers_alarm", B)
         ttk.Checkbutton(row, text="A slur sets off the anger alarm", variable=V["slur_triggers_alarm"]).pack(side="left", padx=12)
-        ttk.Button(row, text="Edit word list", command=self._edit_words).pack(side="left")
+        ttk.Button(row, text="Word list...", command=self._edit_words).pack(side="left")
 
         # Voice chat tab
         t = ttk.Frame(nb, padding=12)
@@ -790,10 +922,54 @@ class App:
         V["vmic_device"] = self._var("vmic_device", S, restart)
         self.vmic_box = ttk.Combobox(t, textvariable=V["vmic_device"], state="readonly")
         self.vmic_box.grid(row=1, column=1, sticky="ew", padx=8, pady=(8, 0))
-        ttk.Button(t, text="Get VB-Cable", command=lambda: webbrowser.open(VB_CABLE_URL)).grid(row=1, column=2, pady=(8, 0))
+        ttk.Button(t, text="Install VB-Cable", command=self.install_vb_cable).grid(row=1, column=2, pady=(8, 0))
         wrap_label(t, "Install VB-Cable (free), pick \"CABLE Input\" here, then choose \"CABLE Output\" as your "
                       "microphone in Discord/Teams/etc. Choose what goes to voice chat on the Sound and Slurs tabs.",
                    width=600).grid(row=2, column=0, columnspan=3, sticky="w", pady=(8, 0))
+
+        # Fun tab
+        t = ttk.Frame(nb, padding=12)
+        nb.add(t, text="Fun")
+        row = ttk.Frame(t)
+        row.pack(fill="x")
+        V["chipmunk"] = self._var("chipmunk", B)
+        ttk.Checkbutton(row, text="Chipmunk mode: my voice in voice chat goes squeaky while I'm angry",
+                        variable=V["chipmunk"]).pack(side="left")
+        self.chipmunk_note = ttk.Label(row, style="Dim.TLabel")
+        self.chipmunk_note.pack(side="left", padx=8)
+        row = ttk.Frame(t)
+        row.pack(fill="x", pady=(6, 0))
+        V["shake_window"] = self._var("shake_window", B)
+        ttk.Checkbutton(row, text="Shake the window", variable=V["shake_window"]).pack(side="left")
+        V["flash_window"] = self._var("flash_window", B)
+        ttk.Checkbutton(row, text="Flash red", variable=V["flash_window"]).pack(side="left", padx=12)
+        ttk.Label(row, text="(while the alarm is going)", style="Dim.TLabel").pack(side="left")
+        row = ttk.Frame(t)
+        row.pack(fill="x", pady=(10, 0))
+        V["jar_enabled"] = self._var("jar_enabled", B)
+        ttk.Checkbutton(row, text="Swear jar:", variable=V["jar_enabled"]).pack(side="left")
+        V["jar_fine_word"] = self._var("jar_fine_word", D)
+        ttk.Spinbox(row, from_=0, to=1000, increment=1, width=5, textvariable=V["jar_fine_word"]).pack(side="left", padx=4)
+        ttk.Label(row, text="per bad word,").pack(side="left")
+        V["jar_fine_anger"] = self._var("jar_fine_anger", D)
+        ttk.Spinbox(row, from_=0, to=1000, increment=1, width=5, textvariable=V["jar_fine_anger"]).pack(side="left", padx=4)
+        ttk.Label(row, text="per anger episode   Currency").pack(side="left")
+        V["jar_currency"] = self._var("jar_currency", S)
+        ttk.Entry(row, textvariable=V["jar_currency"], width=5).pack(side="left", padx=4)
+        row = ttk.Frame(t)
+        row.pack(fill="x", pady=(4, 0))
+        self.jar_label = ttk.Label(row, font=("Segoe UI", 10, "bold"))
+        self.jar_label.pack(side="left")
+        ttk.Button(row, text="I paid up (empty the jar)", command=self.empty_jar).pack(side="left", padx=10)
+        row = ttk.Frame(t)
+        row.pack(fill="x", pady=(10, 0))
+        V["achievement_sound"] = self._var("achievement_sound", B)
+        ttk.Checkbutton(row, text="Fanfare when I unlock an achievement", variable=V["achievement_sound"]).pack(side="left")
+        V["achievement_to_vmic"] = self._var("achievement_to_vmic", B)
+        ttk.Checkbutton(row, text="...in voice chat too", variable=V["achievement_to_vmic"]).pack(side="left", padx=8)
+        ttk.Button(row, text="Achievements", command=lambda: AchievementsWindow(self)).pack(side="right")
+        wrap_label(t, "Funny sounds (duck, airhorn, sad trombone...), \"Random funny\" and spoken warnings "
+                      "(\"Voice: Swedish\") are in the sound lists on the Sound and Slurs tabs.", width=600).pack(anchor="w", pady=(10, 0))
 
         # App tab
         t = ttk.Frame(nb, padding=12)
@@ -808,6 +984,8 @@ class App:
         row.pack(fill="x", pady=(8, 0))
         ttk.Button(row, text="Run setup guide", command=lambda: SetupWizard(self)).pack(side="left")
         ttk.Button(row, text="Open logs folder", command=lambda: open_path(LOG_DIR)).pack(side="left", padx=6)
+        ttk.Button(row, text="Export settings...", command=self.export_settings).pack(side="left", padx=(12, 0))
+        ttk.Button(row, text="Import settings...", command=self.import_settings).pack(side="left", padx=6)
         row = ttk.Frame(t)
         row.pack(fill="x", pady=(8, 0))
         rt = updater.runtime_version()
@@ -868,6 +1046,7 @@ class App:
                 messagebox.showerror("Audio error", f"Couldn't open the microphone:\n{err}")
                 return
         self.analyzer = AngerAnalyzer(self.engine.sr, self.baseline)
+        self.fun.listening(time.monotonic())
         self.listen_btn.configure(text="Stop listening")
         if not self.baseline.calibrated and self._calib_end is None:
             self.sub_label.configure(text="Tip: click \"Calibrate my voice\" for much better accuracy.")
@@ -943,7 +1122,7 @@ class App:
                 if job != self._slur_job:
                     return
                 self.slur_status = "loading speech model..."
-                matcher = sd_mod.build_matcher(APP_DIR, langs, swears)
+                matcher = sd_mod.build_matcher(APP_DIR, langs, swears, s.get("word_pools"))
                 det = sd_mod.SlurDetector(APP_DIR, langs, quality, matcher, self._on_slur, self.log)
                 det.start()
                 while det.status == "loading":
@@ -973,12 +1152,31 @@ class App:
             self.alarm.play_once(s["slur_sound"], speakers=speakers, vmic=vmic)
         if s["slur_triggers_alarm"] and self.analyzer is not None:
             self.analyzer.boost(s["threshold"] + 15)
+        self._ui_q.put(("word", self.alarming))
 
     def _edit_words(self) -> None:
-        sd_mod.build_matcher(APP_DIR, self.settings["slur_languages"], False)  # creates the file if missing
-        open_path(APP_DIR / "blocked_words.txt")
-        if messagebox.askokcancel("Word list", "Edit and save blocked_words.txt, then click OK to reload it."):
-            self._sync_slur_detector()
+        win = getattr(self, "_word_win", None)
+        if win is not None and win.winfo_exists():
+            win.lift()
+            win.focus_force()
+            return
+        self._word_win = WordListWindow(self, APP_DIR)
+
+    def reload_words(self) -> None:
+        """Swap the running detector's word list (no need to reload the speech model)."""
+        det = self.detector
+        if det is not None:
+            s = self.settings
+            det.matcher = sd_mod.build_matcher(APP_DIR, s["slur_languages"], s["slur_swears"], s.get("word_pools"))
+            self.log.info("Word list reloaded")
+
+    def _swears_changed(self) -> None:
+        # The checkbox decides both swear pools again (drop per-pool choices made in the word list).
+        pools = dict(self.settings.get("word_pools") or {})
+        pools.pop("swears_sv", None)
+        pools.pop("swears_en", None)
+        self.settings["word_pools"] = pools
+        self.reload_words()
 
     # ---------------------------------------------------------------- actions
     def preview_sound(self, name: str) -> None:
@@ -1033,10 +1231,16 @@ class App:
         self.v_startup.set(startup_enabled())
 
     def _set_alarm(self, on: bool) -> None:
+        s = self.settings
         if on and not self.alarming:
-            self.events.start_episode(self.settings["threshold"], self.settings["sound"])
+            self.events.start_episode(s["threshold"], s["sound"])
+            self._alarm_started = time.monotonic()
+            self._achieved(self.fun.episode_start(self._alarm_started))
         elif not on and self.alarming:
-            self.events.end_episode()
+            res = self.events.end_episode()
+            if res:
+                fine = s["jar_fine_anger"] if s["jar_enabled"] else 0.0
+                self._achieved(self.fun.episode_end(res[0], res[1], fine))
         self.alarming = on
         self.alarm.active = on
         if not on:
@@ -1102,7 +1306,7 @@ class App:
                 self.root.after(0, lambda: self._install_zip(path, confirm=False))
             except Exception as e:
                 self.log.exception("Update download failed")
-                self.root.after(0, lambda: (messagebox.showerror("Update", f"Download failed:\n{e}"), self.banner_btn.state(["!disabled"])))
+                self.root.after(0, lambda err=e: (messagebox.showerror("Update", f"Download failed:\n{err}"), self.banner_btn.state(["!disabled"])))
         threading.Thread(target=work, daemon=True).start()
 
     def install_update_file(self) -> None:
@@ -1149,6 +1353,7 @@ class App:
         self.vol_label.configure(text=f"{s['volume']:.0f}%")
         self.slur_status_label.configure(text=f"Status: {self.slur_status}")
 
+        self._fun_tick(now)
         with self._lock:
             latest = self._latest
         if not self.engine.running or latest is None or self.analyzer is None:
@@ -1201,8 +1406,10 @@ class App:
                                          f"swing {z.get('var', 0):+.1f}" + ("  [ignoring: alarm playing]" if hold else "")))
             st = self.events.today
             slurs = f"  -  {st['slurs']} slur{'s' if st['slurs'] != 1 else ''}" if s["slur_enabled"] or st["slurs"] else ""
+            jar = f"  -  jar: {fun.fmt_money(self.fun.state['jar'], s['jar_currency'])}" if s["jar_enabled"] else ""
             self.stats_label.configure(text=f"Today: {st['episodes']} anger episode{'s' if st['episodes'] != 1 else ''} "
-                                            f"({fmt_duration(st['anger_seconds'])} of alarm){slurs}")
+                                            f"({fmt_duration(st['anger_seconds'])} of alarm){slurs}{jar}  -  "
+                                            f"calm streak {fmt_duration(self.fun.streak)}")
         self.root.after(66 if visible else 250, self._tick)
 
     def _update_alarm(self, score: float, thr: float, now: float) -> None:
@@ -1241,6 +1448,216 @@ class App:
             self.status_label.configure(text=label, fg=color)
             if not flashing and self.sub_label.cget("text").startswith(("Take a breath", "Stay calm", "Read something")):
                 self.sub_label.configure(text="")
+
+    # ---------------------------------------------------------------- fun
+    def _fun_tick(self, now: float) -> None:
+        s = self.settings
+        dt, self._last_tick = now - self._last_tick, now
+        while True:
+            try:
+                kind, arg = self._ui_q.get_nowait()
+            except queue.Empty:
+                break
+            if kind == "word":
+                self._achieved(self.fun.word(arg, s["jar_fine_word"] if s["jar_enabled"] else 0.0))
+        chip = bool(s["chipmunk"] and self.alarming and self.engine.vmic is not None)
+        self.engine.pitch = (1.45 + 0.4 * self.alarm.intensity) if chip else 1.0
+        self._achieved(self.fun.tick(dt, self.engine.running, self.alarming, chip))
+        if self.root.state() != "iconic":
+            self.jar_label.configure(text=f"In the jar: {fun.fmt_money(self.fun.state['jar'], s['jar_currency'])}"
+                                          f"   (paid so far: {fun.fmt_money(self.fun.state['jar_paid'], s['jar_currency'])})")
+            note = "" if not s["chipmunk"] else ("" if s["vmic_enabled"] else "needs the Voice chat tab set up")
+            self.chipmunk_note.configure(text=note)
+        self._shake(now)
+        self._flash(now)
+
+    def _achieved(self, ids: list[str]) -> None:
+        if not ids:
+            return
+        self._save_soon()
+        for aid in ids:
+            self.log.info("Achievement unlocked: %s", aid)
+        if len(ids) == 1:
+            self.show_toast(f"\u2605  Achievement unlocked: {fun.TITLES[ids[0]]}  -  {fun.DESCRIPTIONS[ids[0]]}")
+        else:
+            self.show_toast(f"\u2605  Achievements unlocked: {', '.join(fun.TITLES[a] for a in ids)}")
+        s = self.settings
+        if s["achievement_sound"]:
+            vm = bool(s["achievement_to_vmic"] and s["vmic_enabled"] and self.engine.vmic is not None)
+            self.alarm.play_once("Achievement", speakers=True, vmic=vm)
+
+    def show_toast(self, text: str, ms: int = 6000) -> None:
+        self.toast.configure(text=text)
+        self.toast.pack(fill="x", before=self.status_label)
+        if self._toast_job:
+            self.root.after_cancel(self._toast_job)
+        self._toast_job = self.root.after(ms, lambda: (self.toast.pack_forget(), setattr(self, "_toast_job", None)))
+
+    def empty_jar(self) -> None:
+        cur = self.settings["jar_currency"]
+        owed = self.fun.state["jar"]
+        if owed <= 0:
+            messagebox.showinfo("Swear jar", "The jar is already empty. Keep it that way!")
+            return
+        if not messagebox.askyesno("Swear jar", f"Did you really pay {fun.fmt_money(owed, cur)}?"):
+            return
+        self.events.jar_paid(fun.fmt_money(owed, cur))
+        self._achieved(self.fun.empty_jar())
+        self._save_soon()
+
+    def _window_pos(self) -> tuple[int, int] | None:
+        m = re.match(r"\d+x\d+([+-]-?\d+)([+-]-?\d+)", self.root.geometry())
+        return (int(m.group(1)), int(m.group(2))) if m else None
+
+    def _shake(self, now: float) -> None:
+        s = self.settings
+        phase = now - self._alarm_started
+        active = (self.alarming and s["shake_window"] and self._calm_since is None and self._calib_end is None
+                  and self.root.state() == "normal" and (phase < 1.2 or phase % 3.0 < 0.35))
+        if active:
+            if self._shake_base is None:
+                self._shake_base = self._window_pos()
+                if self._shake_base is None:
+                    return
+            amp = int(3 + 8 * self.alarm.intensity)
+            x, y = self._shake_base
+            self.root.geometry(f"+{x + random.randint(-amp, amp)}+{y + random.randint(-amp, amp)}")
+        elif self._shake_base is not None:
+            x, y = self._shake_base
+            self._shake_base = None
+            self.root.geometry(f"+{x}+{y}")
+
+    def _flash(self, now: float) -> None:
+        want = self.alarming and self.settings["flash_window"] and self._calm_since is None
+        on = want and int((now - self._alarm_started) / 0.25) % 2 == 0
+        if on == self._flash_on:
+            return
+        self._flash_on = on
+        color = FLASH_RED if on else BG
+        for w in (self.root, self.status_label, self.sub_label, self.meter):
+            w.configure(bg=color)
+
+    # ---------------------------------------------------------------- VB-Cable
+    def install_vb_cable(self) -> None:
+        cable = guess_virtual_cable()
+        if cable and not messagebox.askyesno("VB-Cable", f"A virtual cable is already installed ({cable}).\n\nInstall VB-Cable anyway?"):
+            return
+        if not messagebox.askokcancel("VB-Cable", "This downloads the free VB-Cable driver from vb-audio.com (about 1.3 MB) "
+                                      "and opens its installer.\n\nWindows asks for permission, then click \"Install Driver\" "
+                                      "and restart the PC afterwards."):
+            return
+        self.sub_label.configure(text="Downloading VB-Cable...", fg=DIM)
+
+        def work():
+            try:
+                exe = download_vb_cable(self.log)
+                self.root.after(0, lambda: self._run_vb_installer(exe))
+            except Exception as e:
+                self.log.exception("VB-Cable download failed")
+                self.root.after(0, lambda err=e: self._vb_failed(err))
+        threading.Thread(target=work, daemon=True).start()
+
+    def _vb_failed(self, e: Exception) -> None:
+        self.sub_label.configure(text="")
+        if messagebox.askyesno("VB-Cable", f"Couldn't install VB-Cable automatically:\n{e}\n\nOpen the download page instead?"):
+            webbrowser.open(VB_CABLE_URL)
+
+    def _run_vb_installer(self, exe: Path) -> None:
+        self.sub_label.configure(text="")
+        try:
+            from ctypes import windll
+            rc = windll.shell32.ShellExecuteW(None, "runas", str(exe), None, str(exe.parent), 1)
+        except Exception as e:
+            rc, err = 0, e
+        else:
+            err = None
+        if rc <= 32:
+            self._vb_failed(err or RuntimeError("the installer didn't start (permission refused?)"))
+            return
+        self.log.info("VB-Cable installer started: %s", exe)
+        messagebox.showinfo("VB-Cable", "In the VB-Audio window, click \"Install Driver\".\n\nThen restart your PC. After that, "
+                                        "pick \"CABLE Input\" on the Voice chat tab, and \"CABLE Output\" as your microphone in Discord.")
+
+    # ---------------------------------------------------------------- settings export / import
+    def export_settings(self) -> None:
+        path = filedialog.asksaveasfilename(title="Export settings", defaultextension=".zip",
+                                            initialfile=f"AngerManagement-settings-{time.strftime('%Y-%m-%d')}.zip",
+                                            filetypes=[("Settings file", "*.zip")])
+        if not path:
+            return
+        self.save_settings()
+        s = self.settings
+        try:
+            with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as z:
+                z.writestr("settings.json", json.dumps({"app": "AngerManagement", "version": VERSION, "settings": s}, indent=2))
+                words = APP_DIR / sd_mod.WORD_FILE
+                if words.exists():
+                    z.write(words, sd_mod.WORD_FILE)
+                for name in {s["sound"], s["slur_sound"]}:
+                    f = APP_DIR / "sounds" / name
+                    if not self.library.is_builtin(name) and f.is_file():
+                        z.write(f, f"sounds/{name}")
+        except Exception as e:
+            self.log.exception("Export failed")
+            messagebox.showerror("Export settings", f"Couldn't export:\n{e}")
+            return
+        self.log.info("Exported settings to %s", path)
+        messagebox.showinfo("Export settings", "Settings exported. On another computer: App tab -> Import settings...\n\n"
+                                               "Microphone and speaker choices, voice calibration and achievements stay on each computer.")
+
+    def import_settings(self) -> None:
+        path = filedialog.askopenfilename(title="Import settings", filetypes=[("Settings file", "*.zip *.json")])
+        if not path:
+            return
+        try:
+            words = None
+            sounds: dict[str, bytes] = {}
+            if path.lower().endswith(".json"):
+                data = json.loads(Path(path).read_text(encoding="utf-8"))
+            else:
+                with zipfile.ZipFile(path) as z:
+                    data = json.loads(z.read("settings.json").decode("utf-8"))
+                    if sd_mod.WORD_FILE in z.namelist():
+                        words = z.read(sd_mod.WORD_FILE).decode("utf-8")
+                    for n in z.namelist():
+                        base = n.rsplit("/", 1)[-1]
+                        if n.startswith("sounds/") and base and not base.startswith("_") and Path(base).suffix.lower() in (".mp3", ".wav", ".ogg", ".flac"):
+                            sounds[base] = z.read(n)
+            incoming = data.get("settings", data)
+            if not isinstance(incoming, dict) or "threshold" not in incoming:
+                raise ValueError("no Anger Management settings in that file")
+        except Exception as e:
+            messagebox.showerror("Import settings", f"That isn't an Anger Management settings file:\n{e}")
+            return
+        use_calib = False
+        if incoming.get("baseline"):
+            use_calib = messagebox.askyesno("Import settings", "The file also has a voice calibration. Use it?\n\n"
+                                            "Only say yes if it's YOUR voice (your own export). Otherwise keep your own calibration.")
+        if not messagebox.askyesno("Import settings", "Replace your settings with the ones in this file?\n\n"
+                                   "Your microphone, speakers, virtual cable and achievements are kept."
+                                   + ("\nYour word list will be replaced too (the old one is saved as blocked_words.txt.bak)." if words else "")):
+            return
+        s = self.settings
+        for k, v in incoming.items():
+            if k in DEFAULTS and k not in LOCAL_KEYS and _compatible(k, v):
+                s[k] = float(v) if isinstance(DEFAULTS[k], float) else v
+        if use_calib:
+            s["baseline"] = incoming["baseline"]
+            self.baseline = Baseline.from_dict(incoming["baseline"])
+            if self.analyzer is not None:
+                self.analyzer.baseline = self.baseline
+        if words is not None:
+            wf = APP_DIR / sd_mod.WORD_FILE
+            if wf.exists():
+                shutil.copy2(wf, wf.with_name(wf.name + ".bak"))
+            wf.write_text(words, encoding="utf-8")
+        for name, blob in sounds.items():
+            dest = APP_DIR / "sounds" / name
+            if not dest.exists():
+                dest.write_bytes(blob)
+        self.log.info("Imported settings from %s", path)
+        self.apply_settings(restart_audio=True)
+        messagebox.showinfo("Import settings", "Settings imported.")
 
     # ---------------------------------------------------------------- drawing (cheap: items are moved, not recreated)
     def _layout_meter(self) -> None:
@@ -1293,8 +1710,12 @@ class App:
             g.itemconfigure(self._graph_line, fill=score_color(self.history[-1][1]))
 
     def _quit(self, save: bool = True) -> None:
+        if self._shake_base is not None:
+            x, y = self._shake_base
+            self._shake_base = None
+            self.root.geometry(f"+{x}+{y}")
         if self.alarming:
-            self.events.end_episode()
+            self._set_alarm(False)
         if save:
             self.save_settings()
         if self.detector:

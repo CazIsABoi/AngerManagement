@@ -160,30 +160,85 @@ class WordMatcher:
         return hits
 
 
-def build_matcher(app_dir: Path, languages: list[str], include_swears: bool) -> WordMatcher:
-    lists = builtin_lists()
-    entries: list[str] = []
-    for lang in languages:
-        entries += lists.get(f"slurs_{lang}", [])
-        if include_swears:
-            entries += lists.get(f"swears_{lang}", [])
-    custom = app_dir / "blocked_words.txt"
-    if not custom.exists():
-        custom.write_text(
-            "# Extra words for the slur filter, one per line.\n"
-            "#   word     matches that exact word\n"
-            "#   root*    matches any word starting with root (e.g. idiot* matches idioten)\n"
-            "#   -word    removes a built-in word (e.g. -coon), use the exact built-in spelling\n",
-            encoding="utf-8",
-        )
-    removed = set()
-    for line in custom.read_text(encoding="utf-8").splitlines():
+# --------------------------------------------------------------------------- word pools
+POOLS = [
+    ("slurs_sv", "Slurs - Swedish"),
+    ("slurs_en", "Slurs - English"),
+    ("swears_sv", "Swear words - Swedish"),
+    ("swears_en", "Swear words - English"),
+    ("custom", "My words"),
+]
+POOL_NAMES = dict(POOLS)
+WORD_FILE = "blocked_words.txt"
+WORD_FILE_HEADER = (
+    "# Extra words for the slur filter, one per line. (Slurs tab -> Word list edits this for you.)\n"
+    "#   word     matches that exact word\n"
+    "#   root*    matches any word starting with root (e.g. idiot* matches idioten)\n"
+    "#   -word    turns a word off (built-in or your own), use the exact spelling\n"
+)
+
+
+def default_pools(languages: list[str], include_swears: bool) -> dict[str, bool]:
+    """Pools that are on unless the user says otherwise: the recognized languages' slurs (+ swears)."""
+    return {
+        "slurs_sv": "sv" in languages,
+        "slurs_en": "en" in languages,
+        "swears_sv": include_swears and "sv" in languages,
+        "swears_en": include_swears and "en" in languages,
+        "custom": True,
+    }
+
+
+def effective_pools(languages: list[str], include_swears: bool, overrides: dict | None = None) -> dict[str, bool]:
+    pools = default_pools(languages, include_swears)
+    for k, v in (overrides or {}).items():
+        if k in pools:
+            pools[k] = bool(v)
+    return pools
+
+
+def read_word_file(app_dir: Path) -> tuple[list[str], set[str]]:
+    """Return (custom words, words turned off). Creates the file if missing."""
+    path = app_dir / WORD_FILE
+    if not path.exists():
+        path.write_text(WORD_FILE_HEADER, encoding="utf-8")
+    custom: list[str] = []
+    removed: set[str] = set()
+    for line in path.read_text(encoding="utf-8").splitlines():
         line = line.split("#", 1)[0].strip().lower()
         if line.startswith("-"):
-            removed.add(line[1:].strip())
-        elif line:
-            entries.append(line)
-    return WordMatcher([e for e in entries if e.lower() not in removed])
+            if line[1:].strip():
+                removed.add(line[1:].strip())
+        elif line and line not in custom:
+            custom.append(line)
+    return custom, removed
+
+
+def write_word_file(app_dir: Path, custom: list[str], removed: set[str]) -> None:
+    lines = [WORD_FILE_HEADER.rstrip("\n"), ""]
+    lines += list(custom)
+    if removed:
+        lines += ["", "# Turned off:"] + [f"-{w}" for w in sorted(removed)]
+    path = app_dir / WORD_FILE
+    tmp = path.with_name(path.name + ".new")
+    tmp.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    tmp.replace(path)
+
+
+def all_words(app_dir: Path) -> list[tuple[str, str]]:
+    """Every known word as (pool, entry), built-in pools first."""
+    out = [(pool, w) for pool, words in builtin_lists().items() for w in words]
+    custom, _ = read_word_file(app_dir)
+    return out + [("custom", w) for w in custom]
+
+
+def active_entries(app_dir: Path, pools: dict[str, bool]) -> list[str]:
+    _, removed = read_word_file(app_dir)
+    return [w for pool, w in all_words(app_dir) if pools.get(pool) and w.lower() not in removed]
+
+
+def build_matcher(app_dir: Path, languages: list[str], include_swears: bool, overrides: dict | None = None) -> WordMatcher:
+    return WordMatcher(active_entries(app_dir, effective_pools(languages, include_swears, overrides)))
 
 
 # --------------------------------------------------------------------------- detector

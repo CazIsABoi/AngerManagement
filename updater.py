@@ -92,7 +92,8 @@ def _allowed(rel: str) -> str | None:
     if len(parts) == 2 and parts[0] == "tools" and ext == ".py":
         return "code"
     if len(parts) == 2 and parts[0] == "sounds" and ext in AUDIO_EXTS:
-        return "sound"
+        # sounds/_*.mp3 are the app's own clips (voices) and get replaced; other sounds are only added.
+        return "code" if parts[1].startswith("_") else "sound"
     return None
 
 

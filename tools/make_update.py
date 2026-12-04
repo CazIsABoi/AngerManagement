@@ -19,10 +19,10 @@ def files_to_ship() -> list[Path]:
     for p in sorted(ROOT.iterdir()):
         if p.is_file() and updater._allowed(p.name) == "code":
             out.append(p)
-    for sub, kind in (("tools", "code"), ("sounds", "sound")):
+    for sub in ("tools", "sounds"):
         d = ROOT / sub
         if d.is_dir():
-            out += [p for p in sorted(d.iterdir()) if p.is_file() and updater._allowed(f"{sub}/{p.name}") == kind]
+            out += [p for p in sorted(d.iterdir()) if p.is_file() and updater._allowed(f"{sub}/{p.name}")]
     return out
 
 

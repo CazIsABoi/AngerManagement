@@ -5,6 +5,7 @@ A small Windows app that listens to your microphone and **beeps at you when you 
 Optional extras:
 - **Slur recognition** in Swedish and/or English, with a bleep when you use one.
 - **Voice chat bleeps**: people in Discord or Teams hear the alarm or the slur bleeps through a virtual cable.
+- **Fun stuff**: funny sounds, spoken warnings, chipmunk voice in voice chat, a swear jar, calm streaks and achievements.
 
 Everything runs on your own computer. Audio is never recorded, saved or uploaded.
 
@@ -34,10 +35,11 @@ You can run the guide again any time: **App tab → Run setup guide**.
 | Tab | What's there |
 |---|---|
 | Detection | Microphone, anger threshold, calm-down time, ignore the mic while the alarm plays |
-| Sound | Alarm sound (6 built-in sounds or your own **MP3/WAV/OGG/FLAC**), volume, speaker device, escalation, where the alarm plays (speakers and/or voice chat) |
-| Slurs | Turn recognition on/off, language, accuracy, **Bleep slurs on/off**, where slur bleeps go (voice chat and/or speakers), bleep sound, swear words, make slurs set off the anger alarm, edit word list |
-| Voice chat | Send your mic and the bleeps to a virtual cable |
-| App | Always on top, start with Windows, setup guide, logs, version and updates |
+| Sound | Alarm sound (beeps, funny sounds, spoken warnings or your own **MP3/WAV/OGG/FLAC**), volume, speaker device, escalation, where the alarm plays (speakers and/or voice chat) |
+| Slurs | Turn recognition on/off, language, accuracy, **Bleep slurs on/off**, where slur bleeps go (voice chat and/or speakers), bleep sound, swear words, make slurs set off the anger alarm, **Word list...** |
+| Voice chat | Send your mic and the bleeps to a virtual cable, **Install VB-Cable** button |
+| Fun | Chipmunk mode, shaking/flashing window, swear jar, achievement fanfare |
+| App | Always on top, start with Windows, setup guide, logs, **export/import settings**, version and updates |
 
 **Bleep only slurs in voice chat:** on the Sound tab, untick *Voice chat* under "Play alarm on". On the Slurs tab, tick *Bleep slurs* and *Voice chat*.
 
@@ -55,18 +57,35 @@ You can run the guide again any time: **App tab → Run setup guide**.
   - Accurate: about 465 MB per language.
 - **Privacy:** transcripts are checked against the word list and thrown away. They are never logged. The log only records a masked word, such as `n****r`.
 - **Timing:** the bleep comes right *after* the word. It can't cut the word out before others hear it, because that would require delaying your voice by several seconds.
-- **Word list:** the built-in lists are stored encoded in `slur_detector.py`. Add or remove words in **`blocked_words.txt`** (Slurs tab → Edit word list):
-  - `word` matches exactly,
-  - `root*` matches any word starting with root,
-  - `-word` removes a built-in word.
+- **Word list:** Slurs tab → **Word list...** opens a searchable list of every word.
+  - **Pools:** turn a whole group on or off (Swedish slurs, English slurs, Swedish swears, English swears, your own words). Pools work for any language you recognize, so English slurs can be caught in Swedish speech too.
+  - **Single words:** double-click a word (or select several and click *Turn off*) to switch it off or on. *All shown off* switches every word the search shows.
+  - **Your own words:** type one and click *Add*. Tick *also words that start with it* to catch every form (`idiot` → `idioten`, `idioter`...).
+  - **Test a sentence** shows what would be caught. *Hide words* masks them, for example while streaming.
+  - Everything is saved in `blocked_words.txt` (`word` exact, `root*` prefix, `-word` turned off), which you can still edit by hand.
+
+## Fun stuff
+
+- **Funny sounds:** duck quack, airhorn, sad trombone, bonk, boing, raspberry and slide whistle. **Random funny** picks a different one each time. Try it as the slur bleep.
+- **Spoken warnings:** *Voice: Swedish* / *Voice: English* as the alarm sound. It starts with "Lugna ner dig." and gets more desperate the angrier you get. *Voice reaction* ("Mamma skulle skämmas.") is made for the slur sound.
+- **Chipmunk mode** (Fun tab): while the alarm is going, your voice in voice chat is pitched up. The angrier you are, the squeakier you get. It needs the voice chat cable set up.
+- **Shake and flash:** the window shakes and flashes red while the alarm is going.
+- **Swear jar:** set a fine per bad word (and optionally per anger episode) and a currency. The main window shows what you owe. Click *I paid up* once you've paid. The History window shows each day's fine.
+- **Calm streak and achievements:** the main window shows how long you've stayed calm. 15 achievements (Rage quit, Meltdown, Potty mouth, Zen master...) pop up with a fanfare. See them with the **Achievements** button.
 
 ## Voice chat bleeps (virtual mic)
 
-1. Install **[VB-Cable](https://vb-audio.com/Cable/)** (free) and restart the PC.
+1. Install **[VB-Cable](https://vb-audio.com/Cable/)** (free) and restart the PC. The **Install VB-Cable** button does the download for you: it fetches the official driver from vb-audio.com, checks its signature and opens the installer. You click *Install Driver* and restart.
 2. Voice chat tab: tick *Send my mic + bleeps to a virtual cable* and pick **CABLE Input**.
 3. In Discord / Teams / etc., set your microphone to **CABLE Output**.
 
 The app now passes your voice through, and mixes in the bleeps you chose.
+
+**Why it needs VB-Cable:** to show up as a microphone in Discord, Windows needs an audio driver, and Windows only loads drivers signed by Microsoft. An app can't create one by itself.
+
+## Moving settings to another computer
+
+App tab → **Export settings...** saves a small zip with your settings, word list and your own alarm sounds. On the other computer: App tab → **Import settings...**. Microphone and speaker choices, the virtual cable, achievements and the swear jar stay as they are. The voice calibration is only used if you say it's your own voice.
 
 ## Logs
 
@@ -124,7 +143,10 @@ These combine into a 0–100 score that rises fast and falls slowly. Beeping sta
 | `anger_detector.py` | Voice analysis (pure numpy) |
 | `audio_io.py` | Devices, mic input, speaker / virtual-cable output |
 | `sounds.py` | Built-in sounds and MP3 loading |
-| `slur_detector.py` | Optional speech recognition and word matching |
+| `slur_detector.py` | Optional speech recognition, word pools and word matching |
+| `word_editor.py` | The Word list window |
+| `fun.py` | Swear jar, calm streaks and achievements |
+| `sounds/_voice-*.mp3` | Spoken warning clips (the app's own; your sounds go next to them) |
 | `logbook.py` | App log and events CSV |
 | `updater.py` | Installing update zips and GitHub updates |
 | `version.py` | Version number, update repo, minimum exe runtime |

@@ -57,10 +57,11 @@ class EventLog:
             self._ep["sum"] += score
             self._ep["n"] += 1
 
-    def end_episode(self) -> None:
+    def end_episode(self) -> tuple[float, float] | None:
+        """Close the current episode; returns (duration_s, peak)."""
         ep, self._ep = self._ep, None
         if not ep:
-            return
+            return None
         dur = (datetime.now() - ep["start"]).total_seconds()
         avg = ep["sum"] / max(1, ep["n"])
         self._write(ep["start"], "anger", f"{dur:.1f}", f"{ep['peak']:.0f}", f"{avg:.0f}", f"{ep['threshold']:.0f}", ep["sound"])
@@ -69,6 +70,7 @@ class EventLog:
         self.today["episodes"] += 1
         self.today["anger_seconds"] += dur
         self.today["peak"] = max(self.today["peak"], ep["peak"])
+        return dur, ep["peak"]
 
     # ---- slurs
     def slur(self, masked_word: str, lang: str) -> None:
@@ -76,6 +78,10 @@ class EventLog:
         self.log.info("Slur detected: %s (%s)", masked_word, lang)
         self._roll()
         self.today["slurs"] += 1
+
+    def jar_paid(self, amount: str) -> None:
+        self._write(datetime.now(), "jar", "", "", "", "", f"paid {amount}")
+        self.log.info("Swear jar emptied: %s", amount)
 
     # ---- reading
     def _write(self, when: datetime, *fields) -> None:
