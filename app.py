@@ -138,7 +138,8 @@ CHAOS_FREQS = [("rare", "Rarely (~20 min)"), ("some", "Sometimes (~8 min)"), ("o
 CHAOS_MEAN = {"rare": 1200, "some": 480, "often": 180}
 REPLAY_SECONDS = 4.0          # length of the instant replay (before slow motion)
 REPLAY_BUFFER = 15.0          # seconds of mic audio kept in memory for it (never saved)
-REPLAY_COOLDOWN = 120
+REPLAY_COOLDOWN = 60
+REPLAY_WORD_BEFORE, REPLAY_WORD_AFTER = 1.8, 0.9   # seconds around a bad word in its replay
 APOLOGY_COOLDOWN = 20
 EFFECT_SECONDS = [(3.0, "3 s"), (5.0, "5 s"), (8.0, "8 s"), (10.0, "10 s"), (15.0, "15 s")]
 # Settings that must be one of a few values (checked when loading or importing).
@@ -1371,7 +1372,7 @@ class App:
         row = ttk.Frame(t)
         row.pack(fill="x", pady=(6, 0))
         V["replay_enabled"] = self._var("replay_enabled", B)
-        ttk.Checkbutton(row, text="Instant replay of my rage after I calm down:", variable=V["replay_enabled"]).pack(side="left")
+        ttk.Checkbutton(row, text="Instant replay of bad words (bleeped) and rage:", variable=V["replay_enabled"]).pack(side="left")
         self._choice(row, "replay_style", REPLAY_STYLES, width=13).pack(side="left", padx=6)
         row = ttk.Frame(t)
         row.pack(fill="x", pady=(6, 0))
@@ -1525,7 +1526,7 @@ class App:
         if self._typing is not None and not hold:
             self._typing.append(r.level_db)
         if self._replay_on:
-            self._replay_buf.append((block, r.score))
+            self._replay_buf.append((block, r.score, idx))
             self._replay_len += len(block)
             while self._replay_len > REPLAY_BUFFER * self.engine.sr and len(self._replay_buf) > 1:
                 self._replay_len -= len(self._replay_buf.popleft()[0])
@@ -1630,7 +1631,7 @@ class App:
                 self.alarm.play_once(s["slur_sound"], speakers=speakers, vmic=vmic, variant=kind)
         if s["slur_triggers_alarm"] and self.analyzer is not None:
             self.analyzer.boost(s["threshold"] + 15)
-        self._ui_q.put(("word", (self.alarming, kind, lang)))
+        self._ui_q.put(("word", (self.alarming, kind, lang, span)))
 
     def _punish(self, kind: str) -> None:
         """Time-out and voice effect after a bad word (voice chat only)."""
@@ -1786,31 +1787,76 @@ class App:
             self.alarm.play_once(f"@sorry:{s['voice_lang']}", speakers=True, vmic=self.engine.vmic is not None)
             self._ch("apology")
 
-    def _make_replay(self) -> np.ndarray | None:
-        """The loudest few seconds of the last rage, slowed down / sped up. Built from memory only."""
+    def _make_replay(self, span: tuple[int, int] | None = None) -> tuple[np.ndarray | None, str]:
+        """(clip, reason). Without span: the loudest few seconds of the last rage. With span (mic sample
+        indices of a bad word): the moment around it, with the word itself bleeped out. Memory only."""
         buf = list(self._replay_buf)
-        self._replay_buf.clear()
-        self._replay_len = 0
+        sr = int(self.engine.sr)
         if len(buf) < 5:
-            return None
-        sr = self.engine.sr
-        n = max(1, int(REPLAY_SECONDS * sr / len(buf[0][0])))
-        scores = np.array([sc for _, sc in buf])
-        start = 0 if len(scores) <= n else int(np.argmax(np.convolve(scores, np.ones(n), "valid")))
-        audio = np.concatenate([b for b, _ in buf[start:start + n]]).astype(np.float64)
-        peak = float(np.abs(audio).max())
+            return None, "not enough audio in memory yet"
+        if span is None:
+            self._replay_buf.clear()
+            self._replay_len = 0
+            n = max(1, int(REPLAY_SECONDS * sr / len(buf[0][0])))
+            scores = np.array([sc for _, sc, _ in buf])
+            start = 0 if len(scores) <= n else int(np.argmax(np.convolve(scores, np.ones(n), "valid")))
+            audio = np.concatenate([b for b, _, _ in buf[start:start + n]]).astype(np.float64)
+            base = None
+        else:
+            a, b = int(span[0]), int(span[1])
+            span = (a, b)
+            lo, hi = a - int(REPLAY_WORD_BEFORE * sr), b + int(REPLAY_WORD_AFTER * sr)
+            parts = [(blk, i) for blk, _, i in buf if i + len(blk) > lo and i < hi]
+            if not parts or parts[0][1] > a or parts[-1][1] + len(parts[-1][0]) < b:
+                return None, "the word is no longer in memory"
+            base = int(parts[0][1])
+            audio = np.concatenate([blk for blk, _ in parts]).astype(np.float64)
+            audio = audio[max(0, lo - base):max(0, hi - base)]
+            base = max(base, lo)
+        peak = float(np.abs(audio).max()) if len(audio) else 0.0
         if peak < 1e-3:
-            return None
+            return None, "the audio was silent"
         audio *= 0.8 / peak
+        if span is not None:
+            pad = int(0.08 * sr)
+            c0, c1 = max(0, span[0] - pad - base), min(len(audio), span[1] + pad - base)
+            if c1 > c0:   # never replay the word itself
+                audio[c0:c1] = 0.5 * np.sin(2 * np.pi * 1000.0 * np.arange(c1 - c0) / sr)
         style = self.settings["replay_style"]
         if style == "random":
             style = random.choice(["slowmo", "chipmunk", "normal"])
         speed = {"slowmo": 0.7, "chipmunk": 1.5}.get(style, 1.0)
         clip = resample(audio, sr * speed, REF_SR)
-        fade = int(0.03 * REF_SR)
-        clip[:fade] *= np.linspace(0, 1, fade)
-        clip[-fade:] *= np.linspace(1, 0, fade)
-        return clip.astype(np.float32)
+        fade = min(int(0.03 * REF_SR), len(clip) // 2)
+        if fade:
+            clip[:fade] *= np.linspace(0, 1, fade)
+            clip[-fade:] *= np.linspace(1, 0, fade)
+        return clip.astype(np.float32), ""
+
+    def _play_replay(self, span: tuple[int, int] | None, what: str) -> None:
+        """Announce and play an instant replay (to voice chat too when it's set up), or log why not."""
+        now = time.monotonic()
+        if self.alarm.muted:
+            self.log.info("Instant replay skipped (%s): sounds are muted", what)
+            return
+        if now - self._last_replay < REPLAY_COOLDOWN:
+            self.log.info("Instant replay skipped (%s): the last one was %.0f s ago (at most one per %d s)",
+                          what, now - self._last_replay, REPLAY_COOLDOWN)
+            return
+        try:
+            clip, why = self._make_replay(span)
+        except Exception:
+            self.log.exception("Instant replay failed")
+            return
+        if clip is None:
+            self.log.info("Instant replay skipped (%s): %s", what, why)
+            return
+        self._last_replay = now
+        vm = self.engine.vmic is not None
+        self.alarm.play_once(f"@replay:{self.settings['voice_lang']}", speakers=True, vmic=vm)
+        self.alarm.play_once(clip, speakers=True, vmic=vm)
+        self.log.info("Instant replay of the %s (%.1f s)", what, len(clip) / REF_SR)
+        self._ch("replay")
 
     def _set_alarm(self, on: bool, calmed: bool = False) -> None:
         s = self.settings
@@ -1843,16 +1889,8 @@ class App:
             self._calm_since = None
         if was and not on and calmed and not self.alarm.muted:
             lang = s["voice_lang"]
-            now = time.monotonic()
-            if s["replay_enabled"] and res and res[0] >= 3 and now - self._last_replay >= REPLAY_COOLDOWN:
-                clip = self._make_replay()
-                if clip is not None:
-                    self._last_replay = now
-                    vm = self.engine.vmic is not None
-                    self.alarm.play_once(f"@replay:{lang}", speakers=True, vmic=vm)
-                    self.alarm.play_once(clip, speakers=True, vmic=vm)
-                    self.log.info("Instant replay (%.1f s)", len(clip) / REF_SR)
-                    self._ch("replay")
+            if s["replay_enabled"] and res:
+                self._play_replay(None, "rage")
             names = {"praise": [f"@calm:{lang}"], "slowclap": ["Slow clap"], "applause": ["Applause"],
                      "praise_clap": [f"@calm:{lang}", "Slow clap"]}.get(s["calm_reaction"], [])
             for name in names:
@@ -2181,10 +2219,15 @@ class App:
             except queue.Empty:
                 break
             if kind == "word":
-                alarming, word_kind, lang = arg
+                alarming, word_kind, lang, span = arg
                 self._achieved(self.fun.word(alarming, s["jar_fine_word"] if s["jar_enabled"] else 0.0))
                 self._ch("word", kind=word_kind, lang=lang, alarming=alarming, words_today=self.fun.words_today)
                 self._punish(word_kind)
+                if s["replay_enabled"]:
+                    if span:
+                        self._play_replay(span, "bad word")
+                    else:
+                        self.log.info("Instant replay skipped (bad word): no timing for the word")
             elif kind == "ev":
                 self._ch(arg)
         vm = self.engine.vmic
